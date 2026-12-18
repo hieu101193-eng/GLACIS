@@ -65,23 +65,9 @@ Bộ cài kiểu **bootstrapper**: chỉ chứa app (~40 MB), máy cài thiếu 
 
 Lệnh chẩn đoán: `python glacis.py --list-sensors` · `--aura-info` · `--aura-test3`
 
-## Thành phần bên thứ ba
+## Giấy phép
 
-- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) — MPL-2.0 (DLL trong `lhm/`)
-- [PresentMon](https://github.com/GameTechDev/PresentMon) — MIT (`tools/PresentMon.exe`)
-- [PawnIO](https://pawnio.eu) — tải lúc cài
-- Giao thức LCD/LED tham khảo từ OpenRGB-ASUS-LCD-Plugin, X870E-LCD-Tool, CodeTorchAI/AorusLcd
+Code GLACIS: **MIT** — xem [LICENSE](LICENSE).
+Thư viện, công cụ đi kèm và nhãn hiệu, hình ảnh của các hãng: xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). GLACIS là dự án cá nhân, không liên kết với ASUS, GIGABYTE hay NVIDIA.
 
-Ảnh mainboard và card trong `assets/` là ảnh sản phẩm của ASUS và Gigabyte.
-
-## Đưa lên GitHub
-
-```bat
-winget install Git.Git GitHub.cli
-cd /d "D:\ver 2.3.3\repo"
-git init -b main
-git add .
-git commit -m "GLACIS 2.3.4"
-gh auth login
-gh repo create GLACIS --private --source . --push
-```
+> ⚠️ App ghi trực tiếp xuống phần cứng (I2C, SuperIO, USB). Dùng với rủi ro của bạn.
