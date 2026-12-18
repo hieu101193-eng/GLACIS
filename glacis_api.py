@@ -1,0 +1,2549 @@
+"""
+GLACIS - Backend API & Local Asset/Preview Server for WebView2 UI.
+Reuses all hardware drivers (rog_lcd, aorus_gpu, aura_mb, fan_mb, sensor_lhm,
+temp_led, vga_demo, vga_hero, gpu_view, ui_extras) with shared config.json.
+"""
+
+import collections
+import copy
+import ctypes
+import gc
+import io
+import json
+import mimetypes
+import os
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+from PIL import Image, ImageChops, ImageDraw, ImageOps
+
+import aorus_gpu as G
+import aura_mb
+import fan_mb
+import gpu_tabs as GT
+import gpu_view as GV
+import rog_lcd as RL
+import temp_led as TL
+import tray as TRAY
+import ui_extras as UX
+import vga_demo as VD
+import vga_hero as VH
+import win_guard as WG
+import gpu_tint as GTI
+
+APP_NAME = "GLACIS"
+
+
+def _read_version():
+    """So phien ban lay tu file VERSION (1 cho duy nhat; doi so o do la xong)."""
+    for base in (getattr(sys, "_MEIPASS", None), os.path.dirname(os.path.abspath(__file__))):
+        if base:
+            try:
+                with open(os.path.join(base, "VERSION"), encoding="utf-8-sig") as f:
+                    return f.read().strip()
+            except OSError:
+                pass
+    return "0.0.0"
+
+
+VERSION = _read_version()
+HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
+def _log_file_path():
+    """Nhat ky ra file: canh app (logs/glacis.log) neu ghi duoc, khong thi %LOCALAPPDATA%/GLACIS."""
+    app_dir = os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, "frozen", False) else __file__))
+    for d in (os.path.join(app_dir, "logs"),
+              os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "GLACIS")):
+        try:
+            os.makedirs(d, exist_ok=True)
+            p = os.path.join(d, "glacis.log")
+            with open(p, "a", encoding="utf-8"):
+                pass
+            return p
+        except Exception:
+            continue
+    return None
+
+
+LOG_FILE = _log_file_path()
+_log_file_lock = threading.Lock()
+TEMP_CACHE_TTL = 15.0        # giay: nhiet CPU/RAM cu hon muc nay coi nhu mat (quat ve muc an toan)
+WEB_DIR = os.path.join(HERE, "web")
+ASSET_DIR = os.path.join(HERE, "assets")
+
+
+def get_system_theme():
+    """Detect Windows light/dark theme via Personalize registry key."""
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as k:
+                val, _ = winreg.QueryValueEx(k, "AppsUseLightTheme")
+                return "light" if int(val) == 1 else "dark"
+        except Exception:
+            pass
+    return "dark"
+
+
+def trim_memory(drop_ui_caches=False, extra_clear=None):
+    """Release temporary caches, Python + .NET GC, and trim Windows Working Set."""
+    if drop_ui_caches:
+        try:
+            UX.clear_caches()
+        except Exception:
+            pass
+        try:
+            VH.clear_caches()
+        except Exception:
+            pass
+        if extra_clear:
+            try:
+                extra_clear()
+            except Exception:
+                pass
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        if "clr" in sys.modules:
+            import System
+            System.GC.Collect()
+            System.GC.WaitForPendingFinalizers()
+            System.GC.Collect()
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            k = ctypes.windll.kernel32
+            k.SetProcessWorkingSetSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            k.SetProcessWorkingSetSize(k.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+        except Exception:
+            pass
+
+
+def _ensure_gpu_cfg(cfg):
+    gc_cfg = cfg.setdefault("gpu", {})
+    for k, v in GT.GPU_DEFAULT.items():
+        gc_cfg.setdefault(k, copy.deepcopy(v))
+    tc = gc_cfg.setdefault("temp_led", {})
+    for k, v in TL.TEMP_LED_DEFAULT.items():
+        tc.setdefault(k, copy.deepcopy(v))
+    nz = len(G.RGB_UI_ZONES)
+    if "rgb_zones" not in gc_cfg or len(gc_cfg["rgb_zones"]) != nz:
+        gc_cfg["rgb_zones"] = [
+            dict(
+                mode=gc_cfg["rgb_mode"],
+                colors=list(gc_cfg["rgb_colors"]),
+                speed=gc_cfg["rgb_speed"],
+                brightness=gc_cfg["rgb_brightness"],
+                off=False,
+            )
+            for _ in range(nz)
+        ]
+    else:
+        for z in gc_cfg["rgb_zones"]:
+            z.setdefault("mode", gc_cfg["rgb_mode"])
+            z.setdefault("colors", list(gc_cfg["rgb_colors"]))
+            z.setdefault("speed", gc_cfg["rgb_speed"])
+            z.setdefault("brightness", gc_cfg["rgb_brightness"])
+            z.setdefault("off", False)
+    gc_cfg.setdefault("rgb_sync", True)
+    gc_cfg.setdefault("rgb_zone_map", [list(hw) for _, hw in G.RGB_UI_ZONES])
+    if len(gc_cfg["rgb_zone_map"]) != nz:
+        gc_cfg["rgb_zone_map"] = [list(hw) for _, hw in G.RGB_UI_ZONES]
+    return gc_cfg
+
+
+def _load_rig():
+    p = os.path.join(ASSET_DIR, "rig.json")
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {
+            "title": "BATTLESTATION",
+            "subtitle": "Custom water loop  |  5K2K",
+            "items": [
+                ["CPU", "AMD Ryzen 9 9950X3D", "16C / 32T"],
+                ["MAINBOARD", "ROG Crosshair X870E Glacial", "ASUS | AM5 | 5\" LCD"],
+                ["GPU", "AORUS RTX 5090 MASTER ICE", "32 GB GDDR7 | LCD Edge View"],
+                ["MEMORY", "Corsair Dominator Titanium 48 GB", "DDR5-6200 CL28"],
+                ["DISPLAY", "40\" 5120 x 2160", "Ultrawide 21:9"],
+            ],
+            "badges": ["5.81 GHz", "CO -30", "6200 CL28", "RTX 5090"],
+        }
+
+
+def _load_board_meta():
+    p = os.path.join(ASSET_DIR, "board_glacial.json")
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"quad": [[19.53, 74.0], [167.47, 74.0], [167.47, 337.0], [19.53, 337.0]], "size": [637, 707]}
+
+
+def _top_mem_procs(n=5):
+    """Top app an RAM (gop theo ten, vd nhieu tien trinh chrome.exe). Lay tu Windows qua psutil."""
+    try:
+        import psutil
+        agg = {}
+        for p in psutil.process_iter(["name", "memory_info"]):
+            try:
+                nm = p.info.get("name") or "?"
+                mi = p.info.get("memory_info")
+                if mi:
+                    agg[nm] = agg.get(nm, 0) + int(mi.rss)
+            except Exception:
+                continue
+        top = sorted(agg.items(), key=lambda x: -x[1])[:n]
+        return [{"name": k, "bytes": v} for k, v in top if k not in ("System Idle Process",)]
+    except Exception:
+        return []
+
+
+SSD_READ_INTERVAL = 4.0     # giay: nhiet SSD len xuong cham, khong can doc moi giay
+
+
+def _ensure_ssd_cfg(cfg):
+    s = cfg.setdefault("ssd", {})
+    s["alert_on"] = bool(s.get("alert_on", False))
+    try:
+        s["alert_c"] = max(40, min(95, int(s.get("alert_c", 70))))
+    except (TypeError, ValueError):
+        s["alert_c"] = 70
+    s["sel"] = str(s.get("sel", "") or "")
+    return s
+
+
+class GlacisController:
+    """Central hardware orchestrator + preview renderer for GLACIS."""
+
+    def __init__(self):
+        self.cfg = RL.load_config()
+        self.cfg.setdefault("ui_theme", "system")
+        aura_mb.fill_cfg(self.cfg)
+        fan_mb.fill_cfg(self.cfg)
+        _ensure_gpu_cfg(self.cfg)
+        _ensure_ssd_cfg(self.cfg)
+        # Bản "đã áp dụng": phần cứng + file cấu hình chỉ theo bản này.
+        # self.cfg là bản nháp UI đang chỉnh — chỉ đẩy sang khi bấm Áp dụng.
+        self.applied = copy.deepcopy(self.cfg)
+        self.rig = _load_rig()
+        self._ssd_watch = False          # UI dang mo tab SSD
+        self._ssd_alerted = {}           # id -> True khi da bao nong (bao lai sau khi nguoi xuong)
+        self._ssd_on = None
+        self.on_notify_cb = None
+        self._ui_view = ("home", "")     # trang UI dang mo (view, sub) - de biet co can doc SMBus khong
+        self._ram_on = None
+        self._ram_procs = []
+        self._ram_procs_ts = 0.0
+        self.board_meta = _load_board_meta()
+
+        self._lock = threading.RLock()
+        self._render_lock = threading.RLock()
+        self._logs = collections.deque(maxlen=160)
+        self._t0 = time.monotonic()
+        self._hidden = False
+        self._quitting = False
+
+        # Live telemetry state
+        self._mb_rows = []
+        self._cpu_temp = None
+        self._ram_temp = None
+        self._temp_ts = 0.0          # luc cap nhat nhiet CPU/RAM gan nhat (cache het han sau TEMP_CACHE_TTL)
+        self._gpu_sample = {}
+        self._fan_snap = []
+        self._fan_temps = {}
+        self._fan_targets = {}
+        self._mb_temp_sample = None
+        self._vga_temp_sample = None
+        self._upload_progress = {"target": "", "pct": 0.0, "active": False, "msg": ""}
+        self._vga_lcd_on = True
+
+        # UI preview draft state (Main LCD preview-only until confirmed)
+        self._mb_draft = {
+            "mode": int(self.cfg.get("mode", RL.MODE_HWMON)),
+            "mode_index": int(self.cfg.get("mode_index", 0)),
+            "theme": int(self.cfg.get("live", {}).get("theme", 0)),
+            "image_path": self.cfg.get("image", {}).get("path", ""),
+            "image_fit": self.cfg.get("image", {}).get("fit", "cover"),
+            "image_rotate": int(self.cfg.get("image", {}).get("rotate", 0)),
+        }
+        self._vga_draft_override = None
+
+        # Image caches (purged on tray hide)
+        self._thumb_cache = {}
+        self._gif_cache = {}
+        self._faith_cache = {}
+        self._viewset = None
+        self._side_base_rgba = None
+
+        # Shared sensor hub (lazy)
+        self._sensor_hub = None
+        self._sensor_hub_lock = threading.Lock()
+        self._idle_sensor_stop = threading.Event()
+        self._idle_sensor_thread = None
+
+        # Hardware devices & runners
+        self.lcd_dev = RL.LcdDevice(log=self._log)
+        self.live_runner = RL.LiveRunner(self.lcd_dev, self.cfg, log=self._log)
+        self.live_runner.on_update = self._on_mb_live_update
+        self.slideshow = RL.SlideshowRunner(self.lcd_dev, log=self._log)
+
+        self.aura = aura_mb.AuraMainboard(log=self._log)
+        self.mb_temp = aura_mb.MbTempRunner(
+            self.aura,
+            lambda: aura_mb.fill_cfg(self.applied),
+            self._read_cpu_temp,
+            log=self._log,
+            on_sample=self._on_mb_temp_sample,
+        )
+
+        self.fan_ctrl = fan_mb.FanController(log=self._log)
+        self.fan_runner = fan_mb.FanRunner(
+            self.fan_ctrl,
+            lambda: fan_mb.fill_cfg(self.applied),
+            self._read_fan_temps,
+            log=self._log,
+            on_sample=self._on_fan_sample,
+        )
+
+        self.gpu = G.AorusGpu(log=self._log)
+        self.gpu_feed = G.GpuFeedRunner(self.gpu, log=self._log, on_sample=self._on_gpu_sample, push=True)
+        self.gpu_sampler = G.GpuFeedRunner(self.gpu, log=self._log, on_sample=self._on_gpu_sample, push=False)
+        self.gpu_temp_led = TL.TempLedRunner(
+            self.gpu,
+            lambda: _ensure_gpu_cfg(self.applied)["temp_led"],
+            lambda: GT.base_per_hw_from(_ensure_gpu_cfg(self.applied)),
+            lambda: TL.temp_targets(_ensure_gpu_cfg(self.applied)),
+            log=self._log,
+            on_sample=self._on_vga_temp_sample,
+            read_sensor=self._read_sensor_float,
+        )
+        self.gpu_temp_led.ensure = self._ensure_gpu
+
+        # Window / Tray hooks populated by glacis.py
+        self.window = None
+        self.on_show_cb = None
+        self.on_hide_cb = None
+        self.on_quit_cb = None
+        self.on_tray_refresh_cb = None
+
+        self._boot_timers = []
+
+    # ------------------------------------------------------------ logging --
+    def _log(self, msg):
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] {msg}"
+        with self._lock:
+            self._logs.append(line)
+        if LOG_FILE:
+            try:
+                with _log_file_lock:
+                    if os.path.getsize(LOG_FILE) > 1_000_000:        # giu file nho: cat con nua sau
+                        with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as f:
+                            tail = f.read()[-400_000:]
+                        with open(LOG_FILE, "w", encoding="utf-8") as f:
+                            f.write(tail)
+                    with open(LOG_FILE, "a", encoding="utf-8") as f:
+                        f.write(time.strftime("%Y-%m-%d ") + line + "\n")
+            except Exception:
+                pass
+
+    def get_logs(self):
+        with self._lock:
+            return list(self._logs)
+
+    GPU_LED_KEYS = ("rgb_", "temp_led")
+
+    def _commit(self, what):
+        """Chép phần nháp `what` (mb_led | mb_fan | gpu_led | gpu_lcd) sang bản đã áp dụng."""
+        with self._lock:
+            if what in ("mb_led", "mb_fan", "ssd"):
+                self.applied[what] = copy.deepcopy(self.cfg.get(what, {}))
+                return
+            src = _ensure_gpu_cfg(self.cfg)
+            dst = self.applied.setdefault("gpu", {})
+            is_led = lambda k: k.startswith(self.GPU_LED_KEYS)
+            for k, v in src.items():
+                if is_led(k) == (what == "gpu_led"):
+                    dst[k] = copy.deepcopy(v)
+
+    def _persisted_cfg(self):
+        out = copy.deepcopy(self.cfg)
+        for k in ("mb_led", "mb_fan", "gpu", "ssd"):
+            if k in self.applied:
+                out[k] = copy.deepcopy(self.applied[k])
+        return out
+
+    def _save_cfg(self):
+        with self._lock:
+            try:
+                RL.save_config(self._persisted_cfg())
+            except Exception as e:
+                self._log(f"Lưu cấu hình lỗi: {e}")
+
+    # ------------------------------------------------------------ sensors --
+    def _get_hub(self):
+        with self._sensor_hub_lock:
+            if self._sensor_hub is None:
+                lv = self.cfg.get("live", {})
+                self._sensor_hub = RL.SensorHub(
+                    lv.get("source", "lhm"),
+                    lv.get("cpu_interval", 1.0),
+                    lv.get("ram_interval", 10.0),
+                    self._log,
+                )
+                _hub, _orig_read = self._sensor_hub, self._sensor_hub.read
+
+                def _read_and_absorb():
+                    data = _orig_read()
+                    self._absorb_clock(data)
+                    return data
+                _hub.read = _read_and_absorb
+            return self._sensor_hub
+
+    def _absorb_clock(self, data):
+        """v2.3.2: xung nhịp CPU (MHz, trung bình các nhân) từ dữ liệu cảm biến."""
+        try:
+            v = None
+            for k in ("[Tự đọc] CPU / Clock", "CPU / Clock", "[Cơ bản] CPU / Clock"):
+                if k in data:
+                    v = data[k][0]
+                    break
+            if v is None:
+                for k, val in data.items():
+                    if k.startswith("[HWiNFO]") and "Core Clocks (avg)" in k:
+                        v = val[0]
+                        break
+            if v is not None and float(v) > 100:
+                self._cpu_clock = float(v)
+                self._cpu_clock_ts = time.monotonic()
+        except Exception:
+            pass
+
+    def _reset_hub(self):
+        with self._sensor_hub_lock:
+            self._sensor_hub = None
+
+    def _read_sensor_float(self, key):
+        try:
+            data = self._get_hub().read()
+            val = data.get(key)
+            if val is not None:
+                return float(val[0])
+        except Exception:
+            pass
+        return None
+
+    def _set_temps(self, cpu=None, ram=None):
+        if cpu is not None:
+            self._cpu_temp = float(cpu)
+        if ram is not None:
+            self._ram_temp = float(ram)
+        if cpu is not None or ram is not None:
+            self._temp_ts = time.monotonic()
+
+    def _temps_fresh(self):
+        return (time.monotonic() - self._temp_ts) < TEMP_CACHE_TTL
+
+    def _read_cpu_temp(self):
+        """Nhiet CPU that (doc thang hub; chi dung cache neu hub loi va cache con moi)."""
+        v = self._read_sensor_float(RL.VIRTUAL_CPU)
+        if v is not None:
+            self._set_temps(cpu=v)
+            return v
+        if self._cpu_temp is not None and self._temps_fresh():
+            return float(self._cpu_temp)
+        return None
+
+    def _read_fan_temps(self):
+        out = {}
+        try:
+            data = self._get_hub().read()
+            if RL.VIRTUAL_CPU in data:
+                out["cpu"] = float(data[RL.VIRTUAL_CPU][0])
+            if RL.VIRTUAL_RAM in data:
+                out["ram"] = float(data[RL.VIRTUAL_RAM][0])
+            self._set_temps(out.get("cpu"), out.get("ram"))
+        except Exception:
+            pass
+        fresh = self._temps_fresh()          # cache cu (>TTL) khong dung cho quat
+        if "cpu" not in out and self._cpu_temp is not None and fresh:
+            out["cpu"] = float(self._cpu_temp)
+        if "ram" not in out and self._ram_temp is not None and fresh:
+            out["ram"] = float(self._ram_temp)
+        if self._gpu_sample and self._gpu_sample.get("temp") is not None:
+            out["gpu"] = float(self._gpu_sample["temp"])
+        try:
+            r = self._ssd_reader()
+            if r is not None and r.storage_ts and time.monotonic() - r.storage_ts < 20:
+                ts = [d["temp"] for d in r.storage if d.get("temp") is not None]
+                if ts:
+                    out["ssd"] = max(ts)
+        except Exception:
+            pass
+        return out
+
+    def _on_mb_live_update(self, shown):
+        # Chi luu de hien thi. KHONG suy nhiet do tu nhan dong (vd "CPU PWR 53W" -> nham thanh 53 C).
+        with self._lock:
+            self._mb_rows = list(shown)
+
+    def _on_gpu_sample(self, smp):
+        with self._lock:
+            self._gpu_sample = dict(smp)
+
+    def _on_fan_sample(self, snap, temps, targets):
+        with self._lock:
+            self._fan_snap = list(snap)
+            self._fan_temps = dict(temps or {})
+            self._fan_targets = {k: [v[0], v[1]] for k, v in (targets or {}).items()}
+            if temps:
+                self._set_temps(temps.get("cpu"), temps.get("ram"))
+
+    def _on_mb_temp_sample(self, t, ema, rgb):
+        with self._lock:
+            self._mb_temp_sample = {"temp": round(float(t), 1), "ema": round(float(ema), 1),
+                                    "color": "#{:02x}{:02x}{:02x}".format(*rgb)}
+
+    def _on_vga_temp_sample(self, t, ema, rgbs):
+        col = next(iter(rgbs.values()), (0, 160, 255))
+        with self._lock:
+            self._vga_temp_rgbs = {int(zi): "#{:02x}{:02x}{:02x}".format(*c) for zi, c in rgbs.items()}
+            self._vga_temp_sample = {"temp": round(float(t), 1), "ema": round(float(ema), 1),
+                                     "color": "#{:02x}{:02x}{:02x}".format(*col)}
+
+    # ------------------------------------------------------------ startup --
+    def start(self, start_hidden=False):
+        self._hidden = bool(start_hidden)
+        threading.Thread(target=self._startup_sequence, args=(bool(start_hidden),),
+                         daemon=True, name="GlacisStartup").start()
+
+    def _diag_sensors(self):
+        """Ghi vao nhat ky tinh trang cac thu cam bien can (de do loi khi may thay doi phan mem)."""
+        try:
+            import sensor_lhm as SL
+            self._log(f"Chẩn đoán: v{VERSION} · quyền Admin: {'có' if SL.is_admin() else 'KHÔNG'} · thư mục LHM: "
+                      f"{'có' if os.path.exists(os.path.join(SL.LHM_DIR, 'LibreHardwareMonitorLib.dll')) else 'THIẾU'} ({SL.LHM_DIR})")
+        except Exception as e:
+            self._log(f"Chẩn đoán LHM lỗi: {e}")
+        if sys.platform == "win32":
+            try:
+                import winreg
+                try:
+                    k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\PawnIO")
+                    img = winreg.QueryValueEx(k, "ImagePath")[0] if k else ""
+                    self._log(f"Chẩn đoán: driver PawnIO đã cài ({img}).")
+                except OSError:
+                    self._log("Chẩn đoán: KHÔNG thấy driver PawnIO (LHM cần nó để đọc CPU/RAM/quạt). Cài lại bằng setup_sensors.ps1 / run.bat.")
+            except Exception as e:
+                self._log(f"Chẩn đoán PawnIO lỗi: {e}")
+            try:
+                ctypes.CDLL("nvapi64.dll")
+                self._log("Chẩn đoán: nvapi64.dll OK (driver NVIDIA).")
+            except Exception as e:
+                self._log(f"Chẩn đoán: KHÔNG load được nvapi64.dll: {e}")
+        try:
+            import pynvml as nv
+            nv.nvmlInit()
+            self._log(f"Chẩn đoán: NVML OK ({nv.nvmlDeviceGetCount()} GPU).")
+        except Exception as e:
+            self._log(f"Chẩn đoán: NVML lỗi: {e}")
+        try:
+            hub = self._get_hub()
+            self._log(f"Chẩn đoán: nguồn cảm biến màn 5\" = {getattr(hub, 'source', '?')} · LHM reader: "
+                      f"{'có' if getattr(hub, 'lhm', None) is not None else 'không'}")
+        except Exception as e:
+            self._log(f"Chẩn đoán SensorHub lỗi: {e}")
+
+    VENDOR_RE = r"asus|armoury|aura|\brog\b|roglive|asio|lighting|gamefirst|gigabyte|\bgcc\b|aorus|gvci|\bgdrv|rgb ?fusion|corsair|icue|openrgb|signalrgb"
+
+    def _diag_vendor_leftovers(self):
+        """Liet ke service / driver / tien trinh con sot cua ASUS, Gigabyte, Corsair... (chi doc, khong sua gi)."""
+        if sys.platform != "win32":
+            return
+        import re
+        import subprocess
+        rx = re.compile(self.VENDOR_RE, re.I)
+        flags = 0x08000000  # CREATE_NO_WINDOW
+        for kind in ("service", "driver"):
+            try:
+                out = subprocess.run(["sc", "queryex", "type=", kind, "state=", "all"], capture_output=True,
+                                     text=True, errors="replace", timeout=15, creationflags=flags).stdout
+                hits, cur = [], {}
+                for ln in out.splitlines():
+                    ln = ln.strip()
+                    if ln.startswith("SERVICE_NAME:"):
+                        cur = {"n": ln.split(":", 1)[1].strip()}
+                    elif ln.startswith("DISPLAY_NAME:"):
+                        cur["d"] = ln.split(":", 1)[1].strip()
+                    elif ln.startswith("STATE") and cur:
+                        cur["s"] = "chạy" if "RUNNING" in ln else "dừng"
+                        if rx.search(cur.get("n", "") + " " + cur.get("d", "")):
+                            hits.append(f"{cur['n']} ({cur.get('d', '')}, {cur['s']})")
+                        cur = {}
+                lbl = "Service" if kind == "service" else "Driver"
+                self._log(f"Chẩn đoán sót: {lbl}: " + ("; ".join(hits) if hits else "không còn"))
+            except Exception as e:
+                self._log(f"Chẩn đoán sót ({kind}) lỗi: {e}")
+        try:
+            import psutil
+            procs = sorted({p.info["name"] for p in psutil.process_iter(["name"])
+                            if p.info.get("name") and rx.search(p.info["name"])})
+            self._log("Chẩn đoán sót: Tiến trình: " + (", ".join(procs) if procs else "không còn"))
+        except Exception as e:
+            self._log(f"Chẩn đoán sót (tiến trình) lỗi: {e}")
+
+    def _startup_sequence(self, start_hidden):
+        self._diag_sensors()
+        threading.Thread(target=self._diag_vendor_leftovers, daemon=True, name="DiagVendor").start()
+        # 1. Start GPU sampler immediately so telemetry is live
+        if not self.gpu_sampler.running and not self.gpu_feed.running:
+            self.gpu_sampler.start()
+
+        # 2. Connect Mainboard 5" LCD
+        self._connect_mb_lcd(apply_saved=True)
+
+        # 3. Connect & restore Mainboard ARGB LED
+        self._connect_and_restore_aura()
+
+        # 4. Connect & restore VGA AORUS LCD + LED
+        self._connect_and_restore_gpu()
+
+        # 5. Start Fan controller loop
+        time.sleep(0.5)
+        if not self._quitting:
+            self.fan_runner.start()
+
+        # 6. Idle sensor refresher when UI visible and neither live_runner nor fan_runner reads CPU/RAM
+        self._start_idle_sensor_loop()
+
+        # 7. SSD: chi doc o cung khi co ai can (tab SSD / canh bao / man 5" / quat)
+        threading.Thread(target=self._sensor_guard_loop, daemon=True, name="SensorGuard").start()
+
+        # 7. Boot LED restore guard (for vendor services that overwrite LEDs 10-35s after Windows login)
+        if start_hidden:
+            for delay in (18.0, 40.0):
+                t = threading.Timer(delay, self._boot_led_reapply)
+                t.daemon = True
+                t.start()
+                self._boot_timers.append(t)
+            t_trim = threading.Timer(8.0, lambda: trim_memory(drop_ui_caches=True, extra_clear=self.clear_preview_caches))
+            t_trim.daemon = True
+            t_trim.start()
+            self._boot_timers.append(t_trim)
+        else:
+            t_trim = threading.Timer(6.0, lambda: trim_memory(drop_ui_caches=False))
+            t_trim.daemon = True
+            t_trim.start()
+            self._boot_timers.append(t_trim)
+
+    def _start_idle_sensor_loop(self):
+        if self._idle_sensor_thread and self._idle_sensor_thread.is_alive():
+            return
+        self._idle_sensor_stop.clear()
+
+        def loop():
+            while not self._idle_sensor_stop.is_set() and not self._quitting:
+                if not self._hidden and not self.live_runner.running and not self.fan_ctrl.is_open:
+                    try:
+                        data = self._get_hub().read()
+                        self._set_temps(data[RL.VIRTUAL_CPU][0] if RL.VIRTUAL_CPU in data else None,
+                                        data[RL.VIRTUAL_RAM][0] if RL.VIRTUAL_RAM in data else None)
+                    except Exception:
+                        pass
+                elif not self._hidden:
+                    # đang đẩy số màn main / chỉnh quạt: chỉ lấy xung nhịp từ bộ đọc LHM (đọc cache, an toàn)
+                    try:
+                        hub = self._get_hub()
+                        if getattr(hub, "lhm", None) is not None:
+                            self._absorb_clock({"CPU / Clock": v for k, v in hub.lhm.read().items() if k == "CPU / Clock"})
+                    except Exception:
+                        pass
+                self._idle_sensor_stop.wait(2.5)
+
+        self._idle_sensor_thread = threading.Thread(target=loop, daemon=True, name="IdleSensor")
+        self._idle_sensor_thread.start()
+
+    def _connect_mb_lcd(self, apply_saved=False):
+        try:
+            self.lcd_dev.open(self.cfg.get("pid") or None, need_bulk=False)
+            if apply_saved:
+                self.lcd_dev.set_brightness(self.cfg.get("brightness", 80),
+                                            bool(self.cfg.get("standby_wallpaper", False)))
+                mode = int(self.cfg.get("mode", RL.MODE_HWMON))
+                if mode == RL.MODE_HWMON:
+                    self.live_runner.start()
+                else:
+                    self.lcd_dev.set_mode(mode, int(self.cfg.get("mode_index", 0)))
+        except Exception as e:
+            self._log(f"Màn hình chính chưa sẵn sàng: {e}")
+            # Even if LCD HID isn't open, start LiveRunner if configured in HWMON so sensors stay live
+            if apply_saved and int(self.cfg.get("mode", RL.MODE_HWMON)) == RL.MODE_HWMON:
+                try:
+                    self.live_runner.start()
+                except Exception:
+                    pass
+
+    def _connect_and_restore_aura(self):
+        try:
+            m = aura_mb.fill_cfg(self.applied)
+            self.aura.open()
+            self.aura.sync_cfg(m)
+            has_any = m.get("sync") or any(p.get("plug") != "none" for p in m.get("ports", {}).values())
+            if has_any:
+                self.aura.apply_cfg(m)
+            if aura_mb.temp_ports(m):
+                self.mb_temp.start()
+        except Exception as e:
+            self._log(f"Đèn ARGB main chưa sẵn sàng: {e}")
+
+    def _ensure_gpu(self):
+        if not self.gpu.is_open:
+            self.gpu.open()
+
+    def _connect_and_restore_gpu(self):
+        gc_cfg = _ensure_gpu_cfg(self.applied)
+        try:
+            self.gpu.open()
+            if gc_cfg.get("feed", True):
+                self.gpu_sampler.stop()
+                self.gpu_feed.start()
+            if self.gpu.rgb_ok:
+                self._apply_vga_led_hw(save=False)
+        except Exception as e:
+            self._log(f"Card đồ họa chưa sẵn sàng: {e}")
+
+    def _boot_led_reapply(self):
+        if self._quitting:
+            return
+        try:
+            m = aura_mb.fill_cfg(self.applied)
+            if m.get("sync") or any(p.get("plug") != "none" for p in m.get("ports", {}).values()):
+                self.aura.apply_cfg(m)
+                if aura_mb.temp_ports(m):
+                    self.mb_temp.start()
+        except Exception:
+            pass
+        try:
+            if not self.gpu.is_open:
+                self.gpu.open()
+            if self.gpu.rgb_ok:
+                self._apply_vga_led_hw(save=False)
+        except Exception:
+            pass
+
+    def set_hidden(self, is_hidden):
+        """Mode 1 Hibernation: pause UI-only loops and trim RAM without destroying WebView."""
+        self._hidden = bool(is_hidden)
+        if is_hidden:
+            self._ssd_watch = False       # an xuong khay: thoi ve bieu do SSD
+            if not self.gpu_feed.running and self.gpu_sampler.running:
+                self.gpu_sampler.stop()
+            threading.Timer(
+                0.8,
+                lambda: trim_memory(drop_ui_caches=True, extra_clear=self.clear_preview_caches),
+            ).start()
+        else:
+            if not self.gpu_feed.running and not self.gpu_sampler.running:
+                self.gpu_sampler.start()
+
+    def clear_preview_caches(self):
+        with self._render_lock:
+            self._thumb_cache.clear()
+            self._gif_cache.clear()
+            self._faith_cache.clear()
+            self._side_base_rgba = None
+            if self._viewset is not None:
+                try:
+                    self._viewset.clear_cache()
+                except Exception:
+                    pass
+                self._viewset = None
+
+    def shutdown(self):
+        self._quitting = True
+        for t in self._boot_timers:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+        self._idle_sensor_stop.set()
+        for runner in (self.live_runner, self.slideshow, self.gpu_feed, self.gpu_sampler,
+                       self.gpu_temp_led, self.mb_temp):
+            try:
+                runner.stop()
+            except Exception:
+                pass
+        try:
+            restore = bool(fan_mb.fill_cfg(self.applied).get("restore_on_exit", True))
+            self.fan_runner.stop(restore_bios=restore)
+        except Exception:
+            pass
+        for dev in (self.lcd_dev, self.aura, self.gpu):
+            try:
+                dev.close()
+            except Exception:
+                pass
+        try:                                   # tat PresentMon (FPS) + dong phien ETW
+            import fps_pm
+            fps_pm.shutdown()
+        except Exception:
+            pass
+        try:                                   # dong LHM (PawnIO) sau khi quat da tra ve BIOS
+            import sensor_lhm
+            sensor_lhm.close_reader()
+        except Exception:
+            pass
+        self._save_cfg()
+
+    # ------------------------------------------------------------ status & telemetry --
+    def _connection_status(self):
+        m = aura_mb.fill_cfg(self.applied)
+        gc_cfg = _ensure_gpu_cfg(self.applied)
+        mb_mode = int(self.cfg.get("mode", RL.MODE_HWMON))
+        mb_mode_short = ["Tắt màn", "Hình nền", "Ảnh của bạn", "Animation", "Thông số trực tiếp"][mb_mode] \
+            if 0 <= mb_mode <= 4 else "Thông số"
+        mb_br = int(self.cfg.get("brightness", 80))
+
+        # Count active ARGB ports
+        if m.get("sync"):
+            led_on = sum(1 for p in m["ports"].values() if not p.get("off"))
+            led_sub = f"Đồng bộ · {m['all'].get('mode', 'Static')}"
+        else:
+            led_on = sum(1 for p in m["ports"].values() if p.get("plug") != "none" and not p.get("off"))
+            led_sub = f"{led_on} cổng bật" if led_on else "Đang tắt"
+
+        # Fan summary
+        fc = fan_mb.fill_cfg(self.applied)
+        rpms = [int(round(s["rpm"])) for s in self._fan_snap if s.get("rpm", 0) > 50]
+        fan_rpm_str = f"{rpms[0]} RPM" if rpms else "-- RPM"
+        preset_map = {k: lbl for k, lbl, _ in fan_mb.PRESETS}
+        fan_preset = preset_map.get(fc.get("preset", ""), "Tùy chỉnh" if fan_mb.active_controlled(fc) else "BIOS")
+
+        # VGA LCD summary
+        vm = int(gc_cfg.get("lcd_mode", 0))
+        vga_mode_names = ["Faith 1", "Faith 2", "Faith 3", "Ảnh tĩnh", "Chữ", "GIF", "Chibi", "Carousel"]
+        vga_lcd_sub = f"{vga_mode_names[vm] if 0 <= vm < 8 else 'Faith 1'} · " + (
+            "Đẩy thông số" if self.gpu_feed.running else "Sẵn sàng"
+        )
+
+        # VGA LED summary
+        if gc_cfg.get("rgb_sync", True):
+            vga_led_sub = f"Đồng bộ · {gc_cfg.get('rgb_mode', 'Static')}"
+        else:
+            on_z = sum(1 for z in gc_cfg.get("rgb_zones", []) if not z.get("off"))
+            vga_led_sub = f"{on_z}/5 vùng bật · Từng vùng"
+
+        # GPU sensor summary
+        gs = self._gpu_sample or {}
+        g_t = f"{int(round(gs['temp']))}°C" if gs.get("temp") is not None else "--°C"
+        g_c = f"{int(round(gs['clk']))} MHz" if gs.get("clk") is not None else "-- MHz"
+        g_w = f"{int(round(gs['pw']))} W" if gs.get("pw") is not None else "-- W"
+
+        return {
+            "mb_lcd": {"ok": bool(self.lcd_dev.is_open), "sub": f"{mb_mode_short} · {mb_br}%"},
+            "mb_led": {"ok": bool(self.aura.is_open), "sub": led_sub},
+            "mb_fan": {"ok": bool(self.fan_ctrl.is_open), "sub": f"{fan_rpm_str} · {fan_preset}"},
+            "vga_lcd": {"ok": bool(self.gpu.is_open), "sub": vga_lcd_sub},
+            "vga_led": {"ok": bool(self.gpu.is_open and self.gpu.rgb_ok), "sub": vga_led_sub},
+            "vga_sensor": {"ok": bool(gs), "sub": f"{g_t} · {g_c} · {g_w}"},
+            "online": bool(self.lcd_dev.is_open or self.gpu.is_open or self.aura.is_open or self.fan_ctrl.is_open or gs),
+        }
+
+    def get_telemetry(self):
+        with self._lock:
+            gs = dict(self._gpu_sample or {})
+            return {
+                "cpu_temp": round(float(self._cpu_temp), 1) if self._cpu_temp is not None else None,
+                "ram_temp": round(float(self._ram_temp), 1) if self._ram_temp is not None else None,
+                "cpu_clock": (int(round(self._cpu_clock))
+                              if getattr(self, "_cpu_clock", None) is not None
+                              and time.monotonic() - getattr(self, "_cpu_clock_ts", 0) < TEMP_CACHE_TTL else None),
+                "gpu_temp": int(round(gs["temp"])) if gs.get("temp") is not None else None,
+                "gpu_power": int(round(gs["pw"])) if gs.get("pw") is not None else None,
+                "gpu_clock": int(round(gs["clk"])) if gs.get("clk") is not None else None,
+                "gpu_usage": int(round(gs["use"])) if gs.get("use") is not None else None,
+                "gpu_vram": int(round(gs["mu"])) if gs.get("mu") is not None else None,
+                "gpu_fan": int(round(gs["fan"])) if gs.get("fan") is not None else None,
+                "gpu_mclock": int(round(gs["mclk"])) if gs.get("mclk") is not None else None,
+                "mb_rows": list(self._mb_rows),
+                "fan_snap": list(self._fan_snap),
+                "fan_temps": dict(self._fan_temps),
+                "fan_targets": dict(self._fan_targets),
+                "mb_live_running": bool(self.live_runner.running),
+                "vga_feed_running": bool(self.gpu_feed.running),
+                "vga_lcd_on": bool(self._vga_lcd_on),
+                "mb_temp_led_running": bool(self.mb_temp.running),
+                "vga_temp_led_running": bool(self.gpu_temp_led.running),
+                "mb_temp_sample": self._mb_temp_sample,
+                "vga_temp_sample": self._vga_temp_sample,
+                "upload": dict(self._upload_progress),
+                "status": self._connection_status(),
+                "sys_theme": get_system_theme(),
+                "ssd": self._ssd_tel(),
+                "ram": self._ram_tel(),
+            }
+
+    def get_bootstrap(self):
+        # v2.3.4: hỏi schtasks NGOÀI khoá chung (trước đây giữ self._lock tới 15 s lúc mới bật máy
+        # -> quạt / màn LCD / telemetry đứng chờ, giao diện trông như treo)
+        try:
+            autostart = TRAY.autostart_enabled()
+        except Exception:
+            autostart = False
+        self._log("Giao diện: đã nạp xong, lấy dữ liệu ban đầu.")
+        with self._lock:
+            return {
+                "app": {"name": APP_NAME, "version": VERSION},
+                "cfg": copy.deepcopy(self.cfg),
+                "rig": self.rig,
+                "board_meta": self.board_meta,
+                "sys_theme": get_system_theme(),
+                "autostart": autostart,
+                "used_slots": UX.used_slots(),
+                "mb_ports": aura_mb.PORTS,
+                "mb_effects": [{"name": n, "has_color": bool(c)} for n, _, c in aura_mb.EFFECTS],
+                "fan_spots": fan_mb.HEADER_SPOTS,
+                "fan_presets": [{"key": k, "label": lbl, "points": pts} for k, lbl, pts in fan_mb.PRESETS],
+                "fan_sources": [{"key": k, "label": lbl} for k, lbl in fan_mb.SOURCES],
+                "vga_lcd_modes": [
+                    {"id": 0, "short": "Faith 1", "name": "Faith 1"},
+                    {"id": 1, "short": "Faith 2", "name": "Faith 2"},
+                    {"id": 2, "short": "Faith 3", "name": "Faith 3"},
+                    {"id": 3, "short": "Ảnh tĩnh", "name": "Ảnh tĩnh"},
+                    {"id": 4, "short": "Chữ", "name": "Chữ"},
+                    {"id": 5, "short": "GIF động", "name": "GIF động"},
+                    {"id": 6, "short": "Chibi", "name": "Chibi"},
+                    {"id": 7, "short": "Carousel", "name": "Carousel"},
+                ],
+                "vga_dash_elements": [
+                    {"bit": 0, "label": "GPU Temp"},
+                    {"bit": 1, "label": "Clock"},
+                    {"bit": 2, "label": "Usage"},
+                    {"bit": 3, "label": "Fan RPM"},
+                    {"bit": 4, "label": "VRAM Clock"},
+                    {"bit": 5, "label": "VRAM"},
+                    {"bit": 6, "label": "FPS"},
+                    {"bit": 7, "label": "TGP (W)"},
+                ],
+                "vga_rgb_modes": list(G.RGB_MODES.keys()) + [TL.TEMP_MODE],
+                "vga_rgb_multi": [k for k, v in G.RGB_MODES.items() if v in G.RGB_MULTI] + [TL.TEMP_MODE],
+                "vga_rgb_zones": [{"id": i, "name": name} for i, (name, _) in enumerate(G.RGB_UI_ZONES)],
+                "mb_draft": dict(self._mb_draft),
+                "telemetry": self.get_telemetry(),
+            }
+
+    # ------------------------------------------------------------ actions: system --
+    def set_ui_theme(self, mode):
+        if mode not in ("light", "system", "dark"):
+            return {"ok": False, "error": "Chủ đề không hợp lệ."}
+        with self._lock:
+            self.cfg["ui_theme"] = mode
+        self._save_cfg()
+        return {"ok": True, "ui_theme": mode, "sys_theme": get_system_theme()}
+
+    def notify_theme(self, eff):
+        cb = getattr(self, "on_theme_cb", None)
+        if cb:
+            try:
+                cb("light" if eff == "light" else "dark")
+            except Exception:
+                pass
+        return {"ok": True}
+
+    def set_ui_scale(self, pct):
+        pct = WG.norm_scale(pct)
+        old = WG.norm_scale(self.cfg.get("ui_scale", 100))
+        with self._lock:
+            self.cfg["ui_scale"] = pct
+        self._save_cfg()
+        if self.window is not None and pct != old:
+            threading.Thread(target=WG.lock, args=(self.window, pct, pct / float(old)), daemon=True).start()
+        return {"ok": True, "ui_scale": pct}
+
+    def apply_window_guard(self, restore_geom=False):
+        """Chặn phóng to + giới hạn cỡ; restore_geom=True khôi phục vị trí/cỡ lần trước."""
+        geom = self.cfg.get("win_geom") if restore_geom else None
+        WG.lock(self.window, self.cfg.get("ui_scale", 100), geom=geom)
+
+    def remember_window(self):
+        r = WG.get_rect(self.window)
+        if r and r[2] > 200 and r[3] > 200:
+            with self._lock:
+                self.cfg["win_geom"] = r
+            self._save_cfg()
+
+    def set_close_to_tray(self, on):
+        with self._lock:
+            self.cfg["close_to_tray"] = bool(on)
+        self._save_cfg()
+        return {"ok": True, "close_to_tray": bool(on)}
+
+    def set_autostart(self, on):
+        try:
+            TRAY.set_autostart(bool(on))
+            return {"ok": True, "autostart": TRAY.autostart_enabled()}
+        except Exception as e:
+            return {"ok": False, "error": str(e), "autostart": TRAY.autostart_enabled()}
+
+    def rescan_all(self):
+        def job():
+            self._log("Đang quét lại toàn bộ kết nối phần cứng...")
+            self._connect_mb_lcd(apply_saved=False)
+            try:
+                if not self.aura.is_open:
+                    self.aura.open()
+            except Exception as e:
+                self._log(f"Đèn ARGB main: {e}")
+            try:
+                if not self.gpu.is_open:
+                    self.gpu.open()
+            except Exception as e:
+                self._log(f"Card đồ họa: {e}")
+            try:
+                self.fan_runner.redetect()
+            except Exception as e:
+                self._log(f"Quạt & bơm: {e}")
+        threading.Thread(target=job, daemon=True, name="RescanAll").start()
+        return {"ok": True}
+
+    # ------------------------------------------------------------ actions: Main LCD --
+    def mb_lcd_set_draft(self, patch):
+        with self._lock:
+            if isinstance(patch, dict):
+                self._mb_draft.update(patch)
+        return {"ok": True, "draft": dict(self._mb_draft)}
+
+    def mb_lcd_apply(self, payload):
+        """Apply confirmed Mainboard 5\" LCD settings to hardware and save config."""
+        try:
+            with self._lock:
+                mode = int(payload.get("mode", self.cfg["mode"]))
+                idx = int(payload.get("mode_index", self.cfg["mode_index"]))
+                br = max(0, min(100, int(payload.get("brightness", self.cfg["brightness"]))))
+                standby = bool(payload.get("standby_wallpaper", self.cfg["standby_wallpaper"]))
+                self.cfg["mode"] = mode
+                self.cfg["mode_index"] = idx
+                self.cfg["brightness"] = br
+                self.cfg["standby_wallpaper"] = standby
+                if "live" in payload and isinstance(payload["live"], dict):
+                    lv = self.cfg["live"]
+                    src_changed = payload["live"].get("source", lv.get("source")) != lv.get("source")
+                    lv.update(payload["live"])
+                    if src_changed:
+                        self._reset_hub()
+                self._mb_draft.update(mode=mode, mode_index=idx, theme=int(self.cfg["live"].get("theme", 0)))
+            self._save_cfg()
+
+            # Ensure connected
+            if not self.lcd_dev.is_open:
+                self.lcd_dev.open(self.cfg.get("pid") or None, need_bulk=False)
+
+            self.slideshow.stop()
+            self.lcd_dev.set_brightness(br, standby)
+            if mode == RL.MODE_HWMON:
+                self.live_runner.start()
+            else:
+                self.live_runner.stop()
+                self.lcd_dev.set_mode(mode, idx)
+            self._log(f"Đã áp dụng màn hình chính (độ sáng {br}%).")
+            return {"ok": True}
+        except Exception as e:
+            self._log(f"Lỗi áp dụng màn hình chính: {e}")
+            return {"ok": False, "error": str(e)}
+
+    def mb_lcd_scan_sensors(self):
+        try:
+            r = self._ssd_reader()
+            if r is not None:
+                r.read_storage_once()      # de nhiet SSD co trong danh sach chon
+            data = self._get_hub().read()
+            items = []
+            for k in sorted(data.keys()):
+                val, unit = data[k]
+                u = RL.norm_unit(unit, k)
+                if val is None:
+                    txt = "--"
+                elif isinstance(val, (int, float)):
+                    txt = f"{val:.0f}" if k == RL.VIRTUAL_FPS else f"{val:.1f}{u}"
+                else:
+                    txt = str(val)
+                items.append({"key": k, "value": txt})
+            return {"ok": True, "sensors": items}
+        except Exception as e:
+            return {"ok": False, "error": str(e), "sensors": []}
+
+    def pick_file(self, title="Chọn tệp", file_types=("Tất cả (*.*)",)):
+        if self.window is None:
+            return None
+        try:
+            import webview
+            ft = getattr(webview, "FileDialog", None)
+            dlg_type = ft.OPEN if ft is not None else 10
+            res = self.window.create_file_dialog(dlg_type, allow_multiple=False, file_types=tuple(file_types))
+            if res and len(res) > 0:
+                return str(res[0])
+        except Exception as e:
+            self._log(f"Chọn tệp lỗi: {e}")
+        return None
+
+    def mb_lcd_pick_image(self):
+        p = self.pick_file("Chọn ảnh cho màn 5\"", ("Ảnh (*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif)", "Tất cả (*.*)"))
+        if not p:
+            return {"ok": False, "cancelled": True}
+        with self._lock:
+            self.cfg["image"]["path"] = p
+            self._mb_draft["image_path"] = p
+            self._mb_draft["mode"] = RL.MODE_SLOT
+        self._save_cfg()
+        return {"ok": True, "path": p, "name": os.path.basename(p)}
+
+    def mb_lcd_upload_image(self, opts):
+        path = (opts or {}).get("path") or self.cfg["image"].get("path", "")
+        fit = (opts or {}).get("fit", self.cfg["image"].get("fit", "cover"))
+        rotate = int((opts or {}).get("rotate", self.cfg["image"].get("rotate", 0)))
+        quality = int((opts or {}).get("quality", self.cfg["image"].get("quality", 90)))
+        slot = max(0, min(255, int((opts or {}).get("slot", self.cfg["image"].get("slot", 0)))))
+        if not path or not os.path.exists(path):
+            return {"ok": False, "error": "Chưa chọn tệp ảnh hợp lệ."}
+        with self._lock:
+            self.cfg["image"].update(path=path, fit=fit, rotate=rotate, quality=quality, slot=slot)
+            self.cfg["mode"] = RL.MODE_SLOT
+            self.cfg["mode_index"] = slot
+            self._mb_draft.update(mode=RL.MODE_SLOT, mode_index=slot, image_path=path, image_fit=fit, image_rotate=rotate)
+        self._save_cfg()
+
+        def job():
+            self._upload_progress = {"target": "mb", "pct": 0.05, "active": True, "msg": f"Đang nạp ảnh vào ô {slot}..."}
+            try:
+                self.live_runner.stop()
+                self.slideshow.stop()
+                if not self.lcd_dev.is_open:
+                    self.lcd_dev.open(self.cfg.get("pid") or None, need_bulk=True)
+                with Image.open(path) as im:
+                    prepped = RL.prepare_image(im, fit, rotate)
+                    jpg = RL.encode_jpeg(prepped, quality)
+                    UX.save_thumb("slot", slot, prepped)
+                self.lcd_dev.upload_jpeg(
+                    jpg, slot, show=True,
+                    progress=lambda p: self._upload_progress.update(pct=float(p)),
+                )
+                with self._render_lock:
+                    self._thumb_cache.pop(("mb", "slot", slot), None)
+                self._upload_progress = {"target": "mb", "pct": 1.0, "active": False, "msg": f"Đã nạp vào ô ảnh {slot}."}
+                self._log(f"Đã nạp ảnh vào ô {slot}.")
+            except Exception as e:
+                self._upload_progress = {"target": "mb", "pct": 0.0, "active": False, "msg": f"Lỗi: {e}"}
+                self._log(f"Nạp ảnh màn chính lỗi: {e}")
+
+        threading.Thread(target=job, daemon=True, name="MbUpload").start()
+        return {"ok": True}
+
+    def mb_lcd_delete_slot(self, slot):
+        slot = max(0, min(255, int(slot)))
+        try:
+            if not self.lcd_dev.is_open:
+                self.lcd_dev.open(self.cfg.get("pid") or None, need_bulk=False)
+            self.live_runner.stop()
+            self.lcd_dev.delete_slot(slot)
+            tf = UX.thumb_file("slot", slot)
+            if os.path.exists(tf):
+                try:
+                    os.remove(tf)
+                except OSError:
+                    pass
+            with self._render_lock:
+                self._thumb_cache.pop(("mb", "slot", slot), None)
+            return {"ok": True, "used_slots": UX.used_slots()}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def mb_lcd_clear_slots(self):
+        slots = UX.used_slots()
+        if not slots:
+            return {"ok": True, "used_slots": []}
+        try:
+            if not self.lcd_dev.is_open:
+                self.lcd_dev.open(self.cfg.get("pid") or None, need_bulk=False)
+            self.live_runner.stop()
+            self.lcd_dev.delete_slots(slots)
+            for s in slots:
+                tf = UX.thumb_file("slot", s)
+                if os.path.exists(tf):
+                    try:
+                        os.remove(tf)
+                    except OSError:
+                        pass
+            with self._render_lock:
+                self._thumb_cache.clear()
+            return {"ok": True, "used_slots": UX.used_slots()}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    # ------------------------------------------------------------ SSD --
+    def _ssd_reader(self):
+        try:
+            import sensor_lhm
+            r = sensor_lhm._reader          # chi dung reader da co (do man 5"/quat tao), khong tu tao lien tuc
+            return r if (r is not None and r.ok) else None
+        except Exception:
+            return None
+
+    def _ssd_need(self):
+        if self._ssd_watch:
+            return True
+        ap = _ensure_ssd_cfg(self.applied)
+        if ap.get("alert_on"):
+            return True
+        rows = (self.cfg.get("live") or {}).get("rows") or []
+        if int(self.cfg.get("mode", -1)) == RL.MODE_HWMON and any("SSD / " in str(r.get("sensor", "")) + str(r.get("alt_sensor", "")) for r in rows):
+            return True
+        fc = fan_mb.fill_cfg(self.applied)
+        return any(c.get("mode") == "curve" and c.get("source") == "ssd" for c in fc.get("channels", {}).values())
+
+    # ------------------------------------------------------------ RAM / SMBus --
+    LCD_MODE_NAMES = ["Tắt màn", "Hình nền", "Ảnh của bạn", "Animation", "Thông số"]
+
+    @staticmethod
+    def _is_ram_temp_sensor(key):
+        k = str(key or "")
+        if "RAM nóng nhất" in k:
+            return True
+        return "RAM / " in k and not k.rstrip().endswith(("Load", "Used", "Available"))
+
+    def _ram_reasons(self):
+        """Cac tac vu co the can doc SMBus (nhiet tung thanh RAM). Chi doc khi it nhat 1 muc 'on'."""
+        out = []
+        # 1. Man 5" che do Thong so co dong nhiet RAM
+        mode = int(self.cfg.get("mode", -1))
+        lv = self.cfg.get("live") or {}
+        rows = [r for r in (lv.get("rows") or []) if self._is_ram_temp_sensor(r.get("sensor"))]
+        if mode != RL.MODE_HWMON:
+            nm = self.LCD_MODE_NAMES[mode] if 0 <= mode < len(self.LCD_MODE_NAMES) else "khác"
+            out.append({"key": "lcd", "on": False, "why": f"Màn đang ở chế độ {nm}"})
+        elif str(lv.get("source", "lhm")) == "hwinfo":
+            out.append({"key": "lcd", "on": False, "why": "Màn đang lấy số từ HWiNFO (HWiNFO tự đọc)"})
+        elif rows:
+            lbl = (rows[0].get("label") or "").strip() or "RAM"
+            out.append({"key": "lcd", "on": True, "why": f'Dòng "{lbl}" đang hiện trên màn'})
+        else:
+            out.append({"key": "lcd", "on": False, "why": "Không có dòng nhiệt RAM nào trên màn"})
+        # 2. Live Telemetry (trang chu + duoi anh main) khi cua so dang mo
+        view = self._ui_view[0]
+        if self._hidden:
+            out.append({"key": "live", "on": False, "why": "Cửa sổ đang thu xuống khay"})
+        elif view in ("home", "mb"):
+            out.append({"key": "live", "on": True, "why": "Ô nhiệt RAM ở trang chủ và dưới ảnh main, cửa sổ đang mở"})
+        else:
+            out.append({"key": "live", "on": False, "why": "Đang ở trang card đồ hoạ"})
+        # 3. Tab RAM
+        tab = (not self._hidden) and self._ui_view == ("mb", "ram")
+        out.append({"key": "tab", "on": tab, "why": "Đang mở tab này" if tab else "Chỉ đọc khi mở tab"})
+        # 4. Quat chay theo nhiet RAM (ban da ap dung)
+        fc = fan_mb.fill_cfg(self.applied)
+        fans = [fan_mb.channel_name(cid, c) for cid, c in fc.get("channels", {}).items()
+                if c.get("mode") == "curve" and c.get("source") == "ram"]
+        out.append({"key": "fan", "on": bool(fans),
+                    "why": (", ".join(fans) + " đang chạy theo nhiệt RAM") if fans else "Không có quạt nào chọn nguồn RAM"})
+        return out
+
+    def _ram_guard(self, r):
+        reasons = self._ram_reasons()
+        need = any(x["on"] for x in reasons)
+        if hasattr(r, "set_ram_active"):
+            r.set_ram_active(need)
+        if need != self._ram_on:
+            names = {"lcd": 'màn 5"', "live": "Live Telemetry", "tab": "tab RAM", "fan": "quạt"}
+            if need:
+                why = ", ".join(names[x["key"]] for x in reasons if x["on"])
+                self._log(f"SMBus: bắt đầu đọc nhiệt RAM (vì {why}).")
+            elif self._ram_on is not None:
+                self._log("SMBus: ngừng đọc nhiệt RAM (không còn tác vụ nào cần).")
+            self._ram_on = need
+
+    def _ram_procs_tick(self):
+        # danh sach app an RAM: chi khi dang mo tab RAM, 6s/lan (lay tu Windows, khong qua SMBus)
+        if self._ui_view == ("mb", "ram") and not self._hidden and time.monotonic() - self._ram_procs_ts > 6:
+            self._ram_procs_ts = time.monotonic()
+            self._ram_procs = _top_mem_procs(5)
+
+    def ui_state(self, view, sub=""):
+        self._ui_view = (str(view or ""), str(sub or ""))
+        if self._ui_view == ("mb", "ram"):
+            self._ram_procs_ts = 0.0
+            threading.Thread(target=self._ram_procs_tick, daemon=True).start()
+        r = self._ssd_reader()
+        if r is not None:
+            try:
+                self._ram_guard(r)        # ap ngay, khoi cho vong 2s
+            except Exception:
+                pass
+        return {"ok": True}
+
+    def _ram_tel(self):
+        if self._hidden or self._ui_view != ("mb", "ram"):
+            return None
+        out = {"sticks": [], "mem": None, "procs": list(self._ram_procs), "reasons": self._ram_reasons(),
+               "ago": None, "ms": None, "interval": 10, "active": False}
+        r = self._ssd_reader()
+        if r is not None and hasattr(r, "ram_snapshot"):
+            out.update(r.ram_snapshot())
+        else:
+            out["error"] = "Chưa đọc được cảm biến (cần LHM + quyền Administrator)."
+        try:
+            import psutil
+            vm = psutil.virtual_memory()
+            out["mem"] = {"total": vm.total, "used": vm.total - vm.available, "avail": vm.available}
+        except Exception:
+            pass
+        return out
+
+    def _diag_after_start(self):
+        try:
+            import sensor_lhm as SL
+            r = SL._reader
+            if r is None:
+                self._log("Chẩn đoán (20s): chưa có bộ đọc LHM nào được tạo.")
+            else:
+                vals = r.read()
+                cpu = [k for k in vals if k.startswith("CPU / ")]
+                ram = [k for k in vals if k.startswith("RAM / ") and vals[k][1] == "°C"]
+                self._log(f"Chẩn đoán (20s): LHM ok={r.ok} lỗi={r.error or '-'} · CPU {len(cpu)} giá trị · "
+                          f"nhiệt RAM {len(ram)} thanh (SMBus {'bật' if getattr(r, 'ram_active', False) else 'tắt'}) · "
+                          f"SuperIO quạt: {'có' if getattr(r, '_sio', None) is not None else 'không'}")
+            self._log(f"Chẩn đoán (20s): quạt đọc được {len(self._fan_snap)} kênh · GPU NVML: "
+                      f"{'có số' if (self._gpu_sample or {}).get('temp') is not None else 'chưa có số'}")
+        except Exception as e:
+            self._log(f"Chẩn đoán (20s) lỗi: {e}")
+
+    def _sensor_guard_loop(self):
+        t_start = time.monotonic()
+        diag_done = False
+        while not self._quitting:
+            if not diag_done and time.monotonic() - t_start > 20:
+                diag_done = True
+                self._diag_after_start()
+            try:
+                self._ram_procs_tick()
+                r = self._ssd_reader()
+                if r is not None:
+                    self._ram_guard(r)
+                if r is not None:
+                    need = self._ssd_need()
+                    r.set_storage(SSD_READ_INTERVAL if need else 0)
+                    if need != self._ssd_on:
+                        self._ssd_on = need
+                        if need:
+                            self._log(f"SSD: bắt đầu đọc ổ cứng (mỗi {SSD_READ_INTERVAL:g}s).")
+                        else:
+                            self._log("SSD: ngừng đọc ổ cứng (không còn mục nào cần).")
+                    if need:
+                        self._ssd_check_alert(r)
+            except Exception as e:
+                self._log(f"Bộ đọc cảm biến (SSD/RAM) lỗi: {e}")
+            time.sleep(2.0)
+
+    def _ssd_check_alert(self, r):
+        ap = _ensure_ssd_cfg(self.applied)
+        if not ap.get("alert_on"):
+            return
+        thr = float(ap.get("alert_c", 70))
+        for d in r.storage_snapshot(with_hist=False)["drives"]:
+            t = d.get("temp")
+            if t is None:
+                continue
+            if t >= thr and not self._ssd_alerted.get(d["id"]):
+                self._ssd_alerted[d["id"]] = True
+                msg = f"SSD nóng: {d['name']} đang {t:.0f}°C (ngưỡng {thr:.0f}°C)."
+                self._log(msg)
+                if self.on_notify_cb:
+                    self.on_notify_cb(msg)
+            elif t <= thr - 3:
+                self._ssd_alerted.pop(d["id"], None)
+
+    def ssd_watch(self, on):
+        self._ssd_watch = bool(on)
+        r = self._ssd_reader()
+        if r is not None and on:
+            r.set_storage(SSD_READ_INTERVAL)
+            if not r.storage_ts:
+                r._st_once.set()
+        return {"ok": r is not None, "error": None if r is not None else "Chưa đọc được cảm biến (cần LHM + quyền Administrator)."}
+
+    def ssd_save(self, patch):
+        with self._lock:
+            s = _ensure_ssd_cfg(self.cfg)
+            if isinstance(patch, dict):
+                s.update(patch)
+            _ensure_ssd_cfg(self.cfg)
+            if isinstance(patch, dict) and "sel" in patch:      # chon o: chi la giao dien
+                _ensure_ssd_cfg(self.applied)["sel"] = s["sel"]
+        self._save_cfg()
+        return {"ok": True, "ssd": copy.deepcopy(_ensure_ssd_cfg(self.cfg))}
+
+    def ssd_apply(self):
+        self._commit("ssd")
+        self._ssd_alerted.clear()
+        self._save_cfg()
+        self._log("Đã áp dụng cài đặt SSD.")
+        return {"ok": True}
+
+    def _ssd_tel(self):
+        if not self._ssd_watch:
+            return None
+        r = self._ssd_reader()
+        if r is None:
+            return {"drives": [], "error": "Chưa đọc được cảm biến (cần LHM + quyền Administrator)."}
+        return r.storage_snapshot(with_hist=True)
+
+    # ------------------------------------------------------------ actions: Main LED --
+    def mb_led_save(self, patch):
+        with self._lock:
+            m = aura_mb.fill_cfg(self.cfg)
+            if isinstance(patch, dict):
+                for k, v in patch.items():
+                    if k == "all" and isinstance(v, dict):
+                        m["all"].update(v)
+                    elif k == "temp" and isinstance(v, dict):
+                        m["temp"].update(v)
+                    elif k == "ports" and isinstance(v, dict):
+                        for pid, pv in v.items():
+                            if pid in m["ports"] and isinstance(pv, dict):
+                                m["ports"][pid].update(pv)
+                    else:
+                        m[k] = v
+            if isinstance(patch, dict) and "sel" in patch:
+                aura_mb.fill_cfg(self.applied)["sel"] = patch["sel"]
+        self._save_cfg()
+        return {"ok": True, "mb_led": copy.deepcopy(aura_mb.fill_cfg(self.cfg))}
+
+    def mb_led_apply(self, only_id=None):
+        try:
+            self._commit("mb_led")
+            m = aura_mb.fill_cfg(self.applied)
+            only = [only_id] if only_id else None
+            self.aura.apply_cfg(m, only=only)
+            if aura_mb.temp_ports(m):
+                self.mb_temp.start()
+            else:
+                self.mb_temp.stop()
+            self._save_cfg()
+            self._log("Đã áp dụng đèn ARGB main.")
+            return {"ok": True}
+        except Exception as e:
+            self._log(f"Áp dụng đèn ARGB main lỗi: {e}")
+            return {"ok": False, "error": str(e)}
+
+    def mb_led_all_off(self):
+        """Chỉ đặt nháp: tắt mọi cổng. Phần cứng đổi khi bấm Áp dụng."""
+        try:
+            with self._lock:
+                m = aura_mb.fill_cfg(self.cfg)
+                for p in m["ports"].values():
+                    p["off"] = True
+            self._save_cfg()
+            return {"ok": True, "mb_led": copy.deepcopy(aura_mb.fill_cfg(self.cfg))}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def mb_led_identify(self, pid):
+        m = aura_mb.fill_cfg(self.cfg)
+        p = m["ports"].get(pid)
+        if not p:
+            return {"ok": False, "error": "Cổng không hợp lệ."}
+        ch = int(p.get("ch", aura_mb.PORT_BY_ID[pid]["ch"]))
+
+        def job():
+            try:
+                self.aura.identify(ch)
+                self.aura.apply_cfg(aura_mb.fill_cfg(self.applied))
+            except Exception as e:
+                self._log(f"Nháy thử lỗi: {e}")
+
+        threading.Thread(target=job, daemon=True, name="AuraIdentify").start()
+        return {"ok": True}
+
+    def mb_led_detect(self):
+        try:
+            self.aura.close()
+            self.aura.open()
+            m = aura_mb.fill_cfg(self.cfg)
+            self.aura.sync_cfg(m)
+            self._save_cfg()
+            return {"ok": True, "n_argb": self.aura.n_argb}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    # ------------------------------------------------------------ actions: Main Fan --
+    def mb_fan_save(self, patch, apply_now=False):
+        with self._lock:
+            fc = fan_mb.fill_cfg(self.cfg)
+            if isinstance(patch, dict):
+                for k, v in patch.items():
+                    if k == "channels" and isinstance(v, dict):
+                        for cid, cv in v.items():
+                            if cid in fc["channels"] and isinstance(cv, dict):
+                                fc["channels"][cid].update(cv)
+                    else:
+                        fc[k] = v
+            fan_mb.fill_cfg(self.cfg)
+            # Tuỳ chọn giao diện / tên gọi: không đụng phần cứng → lưu thẳng, khỏi chờ Áp dụng
+            if isinstance(patch, dict):
+                af = fan_mb.fill_cfg(self.applied)
+                for k in ("sel", "hide_zero", "restore_on_exit"):
+                    if k in patch:
+                        af[k] = copy.deepcopy(patch[k])
+                for cid, cv in (patch.get("channels") or {}).items():
+                    if cid in af["channels"] and isinstance(cv, dict):
+                        for k in ("label", "spot"):
+                            if k in cv:
+                                af["channels"][cid][k] = cv[k]
+        if apply_now:
+            self._commit("mb_fan")
+            self.fan_runner.apply_now()
+        self._save_cfg()
+        return {"ok": True, "mb_fan": copy.deepcopy(fan_mb.fill_cfg(self.cfg))}
+
+    def mb_fan_apply_preset(self, key, cid=None):
+        preset = next((p for p in fan_mb.PRESETS if p[0] == key), None)
+        if not preset:
+            return {"ok": False, "error": "Hồ sơ không tồn tại."}
+        _, _, pts = preset
+        with self._lock:
+            fc = fan_mb.fill_cfg(self.cfg)
+            fc["preset"] = key
+            targets = [str(cid)] if cid is not None else list(fc["channels"].keys())
+            for k in targets:
+                c = fc["channels"].get(k)
+                if not c:
+                    continue
+                if pts is None:
+                    c["mode"] = "bios"
+                else:
+                    c["mode"] = "curve"
+                    floor = int(c.get("min_pct", fan_mb.PUMP_MIN_DEFAULT)) if c.get("pump") else 0
+                    c["points"] = [[t, max(floor, p)] for t, p in pts]
+            fan_mb.fill_cfg(self.cfg)
+        return {"ok": True, "mb_fan": copy.deepcopy(fan_mb.fill_cfg(self.cfg))}
+
+    def mb_fan_apply_all(self):
+        self._commit("mb_fan")
+        if not self.fan_runner.running:
+            self.fan_runner.start()
+        else:
+            self.fan_runner.apply_now()
+        self._save_cfg()
+        return {"ok": True}
+
+    def mb_fan_restore_all(self):
+        with self._lock:
+            fc = fan_mb.fill_cfg(self.cfg)
+            fc["preset"] = "bios"
+            for c in fc["channels"].values():
+                c["mode"] = "bios"
+        return {"ok": True, "mb_fan": copy.deepcopy(fan_mb.fill_cfg(self.cfg))}
+
+    def mb_fan_identify(self, cid):
+        try:
+            self.fan_runner.identify(int(cid), pct=75, secs=3.0)
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def mb_fan_redetect(self):
+        self.fan_runner.redetect()
+        return {"ok": True}
+
+    # ------------------------------------------------------------ actions: VGA LCD --
+    def vga_lcd_save(self, patch):
+        with self._lock:
+            gc_cfg = _ensure_gpu_cfg(self.cfg)
+            if isinstance(patch, dict):
+                gc_cfg.update(patch)
+            if "override" in (patch or {}):
+                self._vga_draft_override = patch["override"]
+        self._save_cfg()
+        return {"ok": True, "gpu": copy.deepcopy(_ensure_gpu_cfg(self.cfg))}
+
+    def vga_lcd_set_mode(self, mode):
+        mode = max(0, min(7, int(mode)))
+        with self._lock:
+            gc_cfg = _ensure_gpu_cfg(self.cfg)
+            gc_cfg["lcd_mode"] = mode
+            self._vga_draft_override = None
+        self._commit("gpu_lcd")
+        self._save_cfg()
+        try:
+            self._ensure_gpu()
+            self.gpu.set_mode(mode)
+            self._vga_lcd_on = True
+            return {"ok": True, "lcd_mode": mode}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def vga_lcd_power(self, on):
+        try:
+            self._ensure_gpu()
+            self.gpu.power(bool(on))
+            self._vga_lcd_on = bool(on)
+            return {"ok": True, "on": bool(on)}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def vga_lcd_apply_dash(self, mask, interval):
+        mask = int(mask) & 0xFF
+        interval = max(1, min(60, int(interval)))
+        with self._lock:
+            gc_cfg = _ensure_gpu_cfg(self.cfg)
+            gc_cfg["dash_mask"] = mask
+            gc_cfg["dash_interval"] = interval
+        self._commit("gpu_lcd")
+        self._save_cfg()
+        try:
+            self._ensure_gpu()
+            self.gpu.set_dashboard(mask, interval)
+            self.gpu.save()
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def vga_lcd_set_feed(self, on):
+        on = bool(on)
+        with self._lock:
+            _ensure_gpu_cfg(self.cfg)["feed"] = on
+        self._commit("gpu_lcd")
+        self._save_cfg()
+        try:
+            if on:
+                self._ensure_gpu()
+                self.gpu_sampler.stop()
+                self.gpu_feed.start()
+            else:
+                self.gpu_feed.stop()
+                if not self._hidden and not self.gpu_sampler.running:
+                    self.gpu_sampler.start()
+            return {"ok": True, "feed": on}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def vga_lcd_apply_carousel(self, modes, interval):
+        ms = [int(m) for m in (modes or []) if 0 <= int(m) <= 6] or [0]
+        iv = max(1, min(60, int(interval)))
+        with self._lock:
+            gc_cfg = _ensure_gpu_cfg(self.cfg)
+            gc_cfg["carousel"] = ms
+            gc_cfg["carousel_interval"] = iv
+            gc_cfg["lcd_mode"] = 7
+        self._commit("gpu_lcd")
+        self._save_cfg()
+        try:
+            self._ensure_gpu()
+            self.gpu.set_carousel(ms, iv)
+            self.gpu.set_mode(7)
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def vga_lcd_pick_file(self, kind):
+        if kind == "gif":
+            p = self.pick_file("Chọn ảnh động GIF cho màn VGA", ("Ảnh động GIF (*.gif)", "Tất cả (*.*)"))
+        else:
+            p = self.pick_file("Chọn ảnh tĩnh cho màn VGA", ("Ảnh (*.png;*.jpg;*.jpeg;*.bmp;*.webp)", "Tất cả (*.*)"))
+        if not p:
+            return {"ok": False, "cancelled": True}
+        with self._lock:
+            gc_cfg = _ensure_gpu_cfg(self.cfg)
+            if kind == "gif":
+                gc_cfg["gif"] = p
+                self._vga_draft_override = "gif"
+            else:
+                gc_cfg["image"] = p
+                self._vga_draft_override = "image"
+        self._save_cfg()
+        return {"ok": True, "path": p, "name": os.path.basename(p)}
+
+    def vga_lcd_upload(self, kind, opts=None):
+        opts = opts or {}
+        gc_cfg = _ensure_gpu_cfg(self.cfg)
+        with self._lock:
+            if kind == "image":
+                if opts.get("path"):
+                    gc_cfg["image"] = opts["path"]
+                if opts.get("fit"):
+                    gc_cfg["fit"] = opts["fit"]
+                gc_cfg["lcd_mode"] = 3
+            elif kind == "text":
+                if "text" in opts:
+                    gc_cfg["text"] = str(opts["text"])
+                if "text_size" in opts:
+                    gc_cfg["text_size"] = int(opts["text_size"])
+                if "rainbow" in opts:
+                    gc_cfg["rainbow"] = bool(opts["rainbow"])
+                gc_cfg["lcd_mode"] = 4
+            elif kind == "gif":
+                if opts.get("path"):
+                    gc_cfg["gif"] = opts["path"]
+                if opts.get("fit"):
+                    gc_cfg["fit"] = opts["fit"]
+                if opts.get("gif_max_frames"):
+                    gc_cfg["gif_max_frames"] = int(opts["gif_max_frames"])
+                gc_cfg["lcd_mode"] = 5
+            self._vga_draft_override = None
+        self._commit("gpu_lcd")
+        self._save_cfg()
+
+        def job():
+            self._upload_progress = {"target": "vga", "pct": 0.03, "active": True, "msg": "Đang nạp lên màn VGA..."}
+            try:
+                self._ensure_gpu()
+                cb = lambda p: self._upload_progress.update(pct=float(p))
+                if kind == "image":
+                    path = gc_cfg.get("image", "")
+                    if not path or not os.path.exists(path):
+                        raise RuntimeError("Chưa chọn tệp ảnh tĩnh.")
+                    with Image.open(path) as im:
+                        self.gpu.upload_image(im, gc_cfg.get("fit", "cover"), progress=cb)
+                elif kind == "text":
+                    self.gpu.upload_text(
+                        gc_cfg.get("text", "AORUS"),
+                        int(gc_cfg.get("text_size", 40)),
+                        bool(gc_cfg.get("rainbow", True)),
+                        progress=cb,
+                    )
+                elif kind == "gif":
+                    path = gc_cfg.get("gif", "")
+                    if not path or not os.path.exists(path):
+                        raise RuntimeError("Chưa chọn tệp GIF.")
+                    self.gpu.upload_gif(
+                        path,
+                        gc_cfg.get("fit", "cover"),
+                        int(gc_cfg.get("gif_max_frames", 120)),
+                        progress=cb,
+                    )
+                self._upload_progress = {"target": "vga", "pct": 1.0, "active": False, "msg": "Đã nạp lên màn VGA."}
+            except Exception as e:
+                self._upload_progress = {"target": "vga", "pct": 0.0, "active": False, "msg": f"Lỗi: {e}"}
+                self._log(f"Nạp lên màn VGA lỗi: {e}")
+
+        threading.Thread(target=job, daemon=True, name="VgaUpload").start()
+        return {"ok": True}
+
+    def vga_lcd_save_flash(self):
+        try:
+            self._ensure_gpu()
+            self.gpu.save()
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def vga_lcd_recover(self):
+        def job():
+            self._upload_progress = {"target": "vga", "pct": 0.25, "active": True, "msg": "Đang khôi phục màn VGA..."}
+            try:
+                self._ensure_gpu()
+                self.gpu.recover()
+                with self._lock:
+                    _ensure_gpu_cfg(self.cfg)["lcd_mode"] = 0
+                self._commit("gpu_lcd")
+                self._save_cfg()
+                self._upload_progress = {"target": "vga", "pct": 1.0, "active": False, "msg": "Đã khôi phục màn VGA."}
+            except Exception as e:
+                self._upload_progress = {"target": "vga", "pct": 0.0, "active": False, "msg": f"Lỗi: {e}"}
+
+        threading.Thread(target=job, daemon=True, name="VgaRecover").start()
+        return {"ok": True}
+
+    # ------------------------------------------------------------ actions: VGA LED --
+    def vga_led_save(self, patch):
+        with self._lock:
+            gc_cfg = _ensure_gpu_cfg(self.cfg)
+            if isinstance(patch, dict):
+                for k, v in patch.items():
+                    if k == "temp_led" and isinstance(v, dict):
+                        gc_cfg["temp_led"].update(v)
+                    else:
+                        gc_cfg[k] = v
+            _ensure_gpu_cfg(self.cfg)
+        self._save_cfg()
+        return {"ok": True, "gpu": copy.deepcopy(_ensure_gpu_cfg(self.cfg))}
+
+    def _apply_vga_led_hw(self, save=True):
+        gc_cfg = _ensure_gpu_cfg(self.applied)
+        self._ensure_gpu()
+        targets = TL.temp_targets(gc_cfg)
+        per = GT.base_per_hw_from(gc_cfg)
+        # For temp mode zones, persist cool color as Static fallback in flash
+        for zi, hws, cols, br in targets:
+            cool = GT.hex2rgb(cols[0] if cols else "#00a0ff")
+            for hw in hws:
+                per[hw] = (0x01, [cool], 3, int(br))
+        self.gpu.rgb_apply_zones(per, save=save)
+        if targets:
+            if self.gpu_temp_led.running:
+                self.gpu_temp_led.force = True
+            else:
+                self.gpu_temp_led.start()
+        else:
+            self.gpu_temp_led.stop()
+        if self.on_tray_refresh_cb:
+            self.on_tray_refresh_cb()
+
+    def vga_led_apply(self):
+        try:
+            self._commit("gpu_led")
+            self._apply_vga_led_hw(save=True)
+            self._save_cfg()
+            self._log("Đã áp dụng đèn LED card đồ họa.")
+            return {"ok": True}
+        except Exception as e:
+            self._log(f"Áp dụng LED VGA lỗi: {e}")
+            return {"ok": False, "error": str(e)}
+
+    def vga_led_all_off(self):
+        """Chỉ đặt nháp: tắt cả 5 vùng. Phần cứng đổi khi bấm Áp dụng."""
+        try:
+            with self._lock:
+                gc_cfg = _ensure_gpu_cfg(self.cfg)
+                gc_cfg["rgb_sync"] = False
+                for z in gc_cfg["rgb_zones"]:
+                    z["off"] = True
+            return {"ok": True, "gpu": copy.deepcopy(_ensure_gpu_cfg(self.cfg))}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    def vga_led_identify(self, zi):
+        gc_cfg = _ensure_gpu_cfg(self.cfg)
+        zmap = gc_cfg.get("rgb_zone_map") or [list(hw) for _, hw in G.RGB_UI_ZONES]
+        zi = int(zi)
+        if not (0 <= zi < len(zmap)):
+            return {"ok": False, "error": "Vùng không hợp lệ."}
+        hw = zmap[zi][0]
+
+        def job():
+            try:
+                self._ensure_gpu()
+                self.gpu.rgb_identify(hw)
+                time.sleep(2.4)
+                self._apply_vga_led_hw(save=False)
+            except Exception as e:
+                self._log(f"Nháy thử vùng LED VGA lỗi: {e}")
+
+        threading.Thread(target=job, daemon=True, name="VgaIdentify").start()
+        return {"ok": True}
+
+    def vga_toggle_temp_led(self):
+        if self.gpu_temp_led.running:
+            self.gpu_temp_led.stop()
+        else:
+            if TL.temp_targets(_ensure_gpu_cfg(self.applied)):
+                self.gpu_temp_led.start()
+        if self.on_tray_refresh_cb:
+            self.on_tray_refresh_cb()
+
+    # ------------------------------------------------------------ PIL preview rendering --
+    @staticmethod
+    def _encode_img(im, fmt="PNG", quality=88):
+        buf = io.BytesIO()
+        if fmt == "JPEG":
+            im.convert("RGB").save(buf, "JPEG", quality=quality)
+            return buf.getvalue(), "image/jpeg"
+        im.save(buf, "PNG", compress_level=3)
+        return buf.getvalue(), "image/png"
+
+    def render_mb_thumb(self, kind, idx):
+        key = ("mb", kind, idx)
+        with self._render_lock:
+            if key in self._thumb_cache:
+                return self._thumb_cache[key]
+            if kind == "hw":
+                im = UX.hw_theme_thumb(idx, 144, 256)
+            else:
+                im = UX.get_thumb(kind, idx, 144, 256)
+            data = self._encode_img(im, "JPEG", 88)
+            if len(self._thumb_cache) > 48:
+                self._thumb_cache.clear()
+            self._thumb_cache[key] = data
+            return data
+
+    def render_mb_lcd(self, mode=None, idx=None, theme=None):
+        with self._lock:
+            d = dict(self._mb_draft)
+            rows = list(self._mb_rows)
+            cpu_t = self._cpu_temp
+            ram_t = self._ram_temp
+        mode = int(d["mode"] if mode is None else mode)
+        idx = int(d["mode_index"] if idx is None else idx)
+        theme = int(d["theme"] if theme is None else theme)
+        size = (288, 512)
+
+        with self._render_lock:
+            if mode == RL.MODE_OFF:
+                im = Image.new("RGB", size, (6, 8, 12))
+                return self._encode_img(im, "JPEG", 86)
+
+            if mode == RL.MODE_HWMON:
+                if not rows:
+                    rows = [
+                        ("CPU", f"{cpu_t:.0f}C" if cpu_t is not None else "54C"),
+                        ("RAM", f"{ram_t:.1f}C" if ram_t is not None else "42.0C"),
+                    ]
+                im = UX.render_demo(theme, rows, size=size)
+                return self._encode_img(im, "JPEG", 88)
+
+            if mode == RL.MODE_WALLPAPER:
+                bf = UX.builtin_file("wall", idx)
+                if bf and os.path.exists(bf):
+                    with Image.open(bf) as src:
+                        im = ImageOps.fit(src.convert("RGB"), size, Image.LANCZOS)
+                else:
+                    im = UX.get_thumb("wall", idx, size[0], size[1])
+                return self._encode_img(im, "JPEG", 88)
+
+            if mode == RL.MODE_ANIM:
+                bf = UX.builtin_file("anim", idx)
+                if bf and os.path.exists(bf):
+                    frames = self._get_gif_frames(("mb_anim", idx), bf, size=size, max_f=24)
+                    if frames:
+                        now = time.monotonic() - self._t0
+                        fr = frames[int(now * 8) % len(frames)]
+                        return self._encode_img(fr, "JPEG", 85)
+                im = UX.get_thumb("anim", idx, size[0], size[1])
+                return self._encode_img(im, "JPEG", 86)
+
+            if mode == RL.MODE_SLOT:
+                ip = d.get("image_path")
+                if ip and os.path.exists(ip) and not UX.has_custom("slot", idx):
+                    try:
+                        with Image.open(ip) as src:
+                            im = RL.prepare_image(src, d.get("image_fit", "cover"),
+                                                  int(d.get("image_rotate", 0)), size[0], size[1])
+                        return self._encode_img(im, "JPEG", 88)
+                    except Exception:
+                        pass
+                im = UX.get_thumb("slot", idx, size[0], size[1])
+                return self._encode_img(im, "JPEG", 88)
+
+            return self._encode_img(Image.new("RGB", size, (10, 12, 16)), "JPEG", 85)
+
+    def render_mb_image_preview(self, path, fit="cover", rotate=0):
+        with self._render_lock:
+            if path and os.path.exists(path):
+                try:
+                    with Image.open(path) as src:
+                        im = RL.prepare_image(src, fit, int(rotate), 288, 512)
+                    return self._encode_img(im, "JPEG", 88)
+                except Exception:
+                    pass
+            return self._encode_img(Image.new("RGB", (288, 512), (10, 12, 16)), "JPEG", 85)
+
+    def _get_gif_frames(self, key, path, size=None, fit="cover", max_f=36):
+        if key in self._gif_cache:
+            return self._gif_cache[key]
+        frames = []
+        try:
+            with Image.open(path) as im:
+                n = getattr(im, "n_frames", 1)
+                step = max(1, -(-n // max_f))
+                for i in range(0, n, step):
+                    im.seek(i)
+                    fr = im.convert("RGBA")
+                    if size == (G.W, G.H):
+                        fr = G.fit_image(fr, fit)
+                    elif size:
+                        fr = ImageOps.fit(fr.convert("RGB"), size, Image.LANCZOS)
+                    else:
+                        fr = fr.convert("RGB")
+                    frames.append(fr)
+        except Exception:
+            pass
+        if len(self._gif_cache) >= 4:
+            self._gif_cache.clear()
+        self._gif_cache[key] = frames
+        return frames
+
+    def render_vga_thumb(self, mode):
+        mode = max(0, min(7, int(mode)))
+        key = ("vga", mode)
+        with self._render_lock:
+            if key in self._thumb_cache:
+                return self._thumb_cache[key]
+            im = VD.mode_thumb(mode, VD.DEFAULT_STYLE)
+            data = self._encode_img(im, "PNG")
+            self._thumb_cache[key] = data
+            return data
+
+    def _faith_masks(self, n):
+        if n in self._faith_cache:
+            return self._faith_cache[n]
+        try:
+            inv = lambda im: Image.eval(im.convert("L"), lambda v: 255 - v)
+            full = inv(Image.open(os.path.join(VD.ASSETS, f"faith{n}.png")))
+            simple = inv(Image.open(os.path.join(VD.ASSETS, f"faith{n}_simple.png")))
+            top, bot = VD._blocks(full, VD.STATUS_SEARCH[n])
+            self._faith_cache[n] = (full, simple, top, bot)
+        except Exception:
+            self._faith_cache[n] = None
+        return self._faith_cache[n]
+
+    def _hero_faith_layer(self, n, with_stats, bw, bh):
+        """v2.3.2: lớp hình nền Faith (chim/vạch đan) vẽ thẳng từ mặt nạ gốc 896 px ở đúng cỡ hiển thị
+        trên hình card -> nét, không nhoè. Bỏ chữ "STATUS 000" mẫu giống như màn thật."""
+        key = (n, bool(with_stats), bw, bh)
+        cache = self.__dict__.setdefault("_hero_faith_cache", {})
+        if key in cache:
+            return cache[key]
+        m = self._faith_masks(n)
+        if m is None:
+            return None
+        full, simple, top, bot = m
+        ink = (full if with_stats else simple).copy()        # mực = 255
+        if with_stats and top and bot:
+            d0 = ImageDraw.Draw(ink)
+            d0.rectangle((top[0] - 6, top[1] - 6, top[2] + 6, top[3] + 6), fill=0)
+            d0.rectangle((bot[0] - 6, bot[1] - 6, bot[2] + 6, bot[3] + 6), fill=0)
+        g = Image.eval(ink.resize((bw, bh), Image.BOX), lambda v: 255 - v)
+        g = g.point(lambda v: int(255 * ((v / 255.0) ** 2.2))).convert("RGB")
+        if len(cache) > 12:
+            cache.clear()
+        cache[key] = g
+        return g
+
+    def _hero_lcd(self, bw, bh):
+        """Ảnh màn VGA thu nhỏ cho hình card (Faith: hình nền nét + chữ thật của màn)."""
+        small = self._render_vga_lcd_pil().convert("RGB").resize((bw, bh), Image.LANCZOS)
+        with self._lock:
+            gc_cfg = _ensure_gpu_cfg(self.cfg)
+            mode = {"image": 3, "text": 4, "gif": 5}.get(self._vga_draft_override, int(gc_cfg.get("lcd_mode", 0)))
+            on = self._vga_lcd_on
+            stats = bool(int(gc_cfg.get("dash_mask", 0x81)) & 0xFF)
+        if not on or mode not in (0, 1, 2):
+            return small
+        try:
+            layer = self._hero_faith_layer(mode + 1, stats, bw, bh)
+            return ImageChops.darker(small, layer) if layer is not None else small
+        except Exception:
+            return small
+
+    def _render_vga_lcd_pil(self, mode=None):
+        with self._lock:
+            gc_cfg = copy.deepcopy(_ensure_gpu_cfg(self.cfg))
+            smp = dict(self._gpu_sample or {})
+            on = self._vga_lcd_on
+            ov = self._vga_draft_override
+        if not on:
+            return Image.new("RGB", (G.W, G.H), (8, 10, 14))
+        if mode is None:
+            mode = {"image": 3, "text": 4, "gif": 5}.get(ov, int(gc_cfg.get("lcd_mode", 0)))
+        now = time.monotonic() - self._t0
+
+        if mode in (0, 1, 2):
+            m = self._faith_masks(mode + 1)
+            if m is not None:
+                full, simple, top, bot = m
+                mask_bits = int(gc_cfg.get("dash_mask", 0x81))
+                els = [VD.STAT[i] for i in range(8) if mask_bits & (1 << i)]
+                mask = (full if els else simple).copy()
+                if els and top and bot:
+                    d0 = ImageDraw.Draw(mask)
+                    d0.rectangle((top[0] - 6, top[1] - 6, top[2] + 6, top[3] + 6), fill=0)
+                    d0.rectangle((bot[0] - 6, bot[1] - 6, bot[2] + 6, bot[3] + 6), fill=0)
+                    iv = max(1, int(gc_cfg.get("dash_interval", 3)))
+                    lab, key = els[int(now // iv) % len(els)]
+                    v = smp.get(key) if key else 0
+                    val = "---" if (v is None and key) else f"{float(v or 0):.0f}"
+                    d = ImageDraw.Draw(mask)
+                    VD._fit_text(d, top, lab, "label")
+                    VD._fit_text(d, bot, val, "value")
+                return VD.paint(mask, VD.DEFAULT_STYLE).resize((G.W, G.H), Image.LANCZOS)
+            return VD.mode_thumb(mode, VD.DEFAULT_STYLE)
+
+        if mode == 3:
+            p = gc_cfg.get("image", "")
+            if p and os.path.exists(p):
+                try:
+                    with Image.open(p) as src:
+                        return G.fit_image(src, gc_cfg.get("fit", "cover"))
+                except Exception:
+                    pass
+            return VD.mode_thumb(3, VD.DEFAULT_STYLE)
+
+        if mode == 4:
+            txt = gc_cfg.get("text", "AORUS") or "AORUS"
+            ts = int(gc_cfg.get("text_size", 40))
+            m = G.render_text(txt, ts, fg=(255, 255, 255)).convert("L")
+            if gc_cfg.get("rainbow", True):
+                return VD.rainbow_text(m, (now * 0.25) % 1.0)
+            out = Image.new("RGB", (G.W, G.H), (255, 255, 255))
+            out.paste((20, 22, 26), (0, 0), m)
+            return out
+
+        if mode == 5:
+            p = gc_cfg.get("gif", "")
+            if p and os.path.exists(p):
+                frames = self._get_gif_frames(("vga_gif", p, gc_cfg.get("fit", "cover")), p,
+                                              size=(G.W, G.H), fit=gc_cfg.get("fit", "cover"), max_f=32)
+                if frames:
+                    return frames[int(now * 10) % len(frames)]
+            return VD.mode_thumb(5, VD.DEFAULT_STYLE)
+
+        if mode == 6:
+            pet = os.path.join(VD.ASSETS, "pet_ice.gif")
+            if os.path.exists(pet):
+                frames = self._get_gif_frames(("vga_pet",), pet, size=(G.W, G.H), fit="cover", max_f=24)
+                if frames:
+                    return frames[int(now * 8) % len(frames)]
+            return VD.mode_thumb(6, VD.DEFAULT_STYLE)
+
+        if mode == 7:
+            ms = [int(x) for x in gc_cfg.get("carousel", [0, 3, 5]) if 0 <= int(x) <= 6] or [0]
+            iv = max(1, int(gc_cfg.get("carousel_interval", 5)))
+            cur = ms[int(now // iv) % len(ms)]
+            return self._render_vga_lcd_pil(cur)
+
+        return VD.mode_thumb(0, VD.DEFAULT_STYLE)
+
+    def render_vga_lcd(self, mode=None):
+        with self._render_lock:
+            im = self._render_vga_lcd_pil(mode)
+            return self._encode_img(im, "PNG")
+
+    def _zone_cols(self):
+        with self._lock:
+            gc_cfg = copy.deepcopy(_ensure_gpu_cfg(self.cfg))
+            trgb = dict(getattr(self, "_vga_temp_rgbs", {}) or {}) if self.gpu_temp_led.running else {}
+        return GTI.zone_colors(gc_cfg, getattr(TL, "TEMP_MODE", None), trgb)
+
+    def _tinted_base(self, view, src, only_zone=None):
+        """v2.3.2: ảnh card với màu đèn theo cài đặt LED thật (cache theo bộ màu).
+        only_zone: đang chọn 1 vùng -> các vùng khác hiện như tắt (chỉ trên hình)."""
+        cols = self._zone_cols()
+        if only_zone is not None:
+            # vùng đang chọn sáng đủ; vùng khác vẫn sáng màu thật nhưng dịu (60%); vùng tắt -> bạc
+            sel_col = cols.get(only_zone)
+            if sel_col is None:
+                sel_col = "#ffffff"
+            cols = {z: (sel_col if z == only_zone else (None if c is None else (c, 0.6)))
+                    for z, c in cols.items()}
+        key = (view, tuple(sorted(cols.items(), key=lambda kv: kv[0])))
+        cache = self.__dict__.setdefault("_tint_cache", {})
+        if key in cache:
+            return cache[key]
+        try:
+            base = src
+            if view == "back":
+                prep = self.__dict__.setdefault("_tint_prep", {})
+                if "back" not in prep:
+                    prep["back"] = GTI.back_badge_letters_only(src)   # giữ nguyên màu thân card
+                base = prep["back"]
+            masks = GTI.zone_masks(view, base.size, self._viewset, GV.SHAPES, GV._ellipse_pts)
+            out = GTI.tint(base, [(m, cols.get(z, "keep")) for z, m in masks.items()])
+        except Exception as e:
+            self._log(f"Tô màu hình card lỗi: {e}")
+            out = src
+        if len(cache) > 12:
+            cache.clear()
+        cache[key] = out
+        return out
+
+    def render_vga_hero(self, view="side", sel="none", width=860):
+        """Render transparent RGBA GPU hero (side/front/back) with live LCD & exact zone highlight."""
+        width = max(320, min(1400, int(width)))
+        with self._render_lock:
+            if view == "side":
+                if self._side_base_rgba is None:
+                    with Image.open(VH.SIDE) as im_s:
+                        self._side_base_rgba = im_s.convert("RGBA")
+                _sz = int(sel[3:]) if (sel.startswith("led") and sel[3:].isdigit()) else None
+                native = self._tinted_base("side", self._side_base_rgba, _sz)
+                k = width / float(native.width)
+                th = int(round(native.height * k))
+                src = native.resize((width, th), Image.LANCZOS)
+
+                # Composite live Edge View LCD into exact VGA_SCREEN box
+                x0, y0, x1, y1 = UX.VGA_SCREEN
+                bx0, by0, bx1, by1 = int(x0 * k), int(y0 * k), int(x1 * k), int(y1 * k)
+                bw, bh = max(8, bx1 - bx0), max(8, by1 - by0)
+                lcd = self._hero_lcd(bw, bh).convert("RGBA")
+                smask = Image.new("L", (bw, bh), 0)
+                ImageDraw.Draw(smask).rounded_rectangle(
+                    (0, 0, bw - 1, bh - 1), radius=max(3, int(10 * k)), fill=255
+                )
+
+                if sel == "led3":
+                    ma_n, ml_n = VH._edge_masks_native()
+                    ma = ma_n.resize((width, th), Image.LANCZOS)
+                    ml = ml_n.resize((width, th), Image.LANCZOS)
+                    col = self._zone_cols().get(3)
+                    glow = (255, 255, 255)
+                    if isinstance(col, str) and col.startswith("#") and len(col) == 7:
+                        glow = tuple(int(col[i:i + 2], 16) for i in (1, 3, 5))
+                    out = VH.highlight_leds(src, ImageChops.lighter(ma, ml), glow)
+                    out.paste(lcd, (bx0, by0), smask)
+                elif sel == "lcd":
+                    full_smask = Image.new("L", (width, th), 0)
+                    ImageDraw.Draw(full_smask).rounded_rectangle(
+                        (bx0, by0, bx1, by1), radius=max(3, int(10 * k)), fill=255
+                    )
+                    out = VH.highlight(src, full_smask, dimk=0.70)
+                    out.paste(lcd, (bx0, by0), smask)
+                elif sel.startswith("led"):
+                    out = src.copy()          # vùng chọn không nằm ở mặt cạnh: đèn cạnh hiện như tắt
+                    out.paste(lcd, (bx0, by0), smask)
+                else:
+                    out = src.copy()
+                    out.paste(lcd, (bx0, by0), smask)
+                return self._encode_img(out, "PNG")
+
+            # front or back via gpu_view.ViewSet
+            if self._viewset is None:
+                self._viewset = GV.ViewSet()
+            v = "back" if view == "back" else "front"
+            _sel_z = int(sel[3:]) if (sel.startswith("led") and sel[3:].isdigit()) else None
+            base = self._tinted_base(v, self._viewset.base[v], _sel_z)
+            if sel.startswith("led") and sel[3:].isdigit():
+                zi = int(sel[3:])
+                m = Image.new("L", base.size, 0)          # vòng quạt: tô cả vùng
+                mp = Image.new("L", base.size, 0)         # logo/tấm AORUS: chỉ lấy nét chữ sáng màu
+                d = ImageDraw.Draw(m)
+                dp = ImageDraw.Draw(mp)
+                ok = okp = False
+                for szi, kind, data, _w in GV.SHAPES.get(v, []):
+                    if szi != zi:
+                        continue
+                    if kind == "ring":
+                        cx, cy, ra, rb, ang = data
+                        pts = [self._viewset.to_img(v, *p) for p in GV._ellipse_pts(cx, cy, ra * 1.1, rb * 1.1, ang)]
+                        d.polygon(pts, fill=255)
+                        ok = True
+                    elif kind == "poly":
+                        dp.polygon([self._viewset.to_img(v, *p) for p in data], fill=255)
+                        okp = True
+                alpha = base.getchannel("A").point(lambda val: 255 if val > 128 else 0)
+                if ok or okp:
+                    # v2.3.2: chỉ sáng đúng điểm LED (vòng đèn quạt / nét chữ AORUS), quầng cùng màu đèn
+                    r_, g_, b_, _a = base.split()
+                    mx = ImageChops.lighter(ImageChops.lighter(r_, g_), b_)
+                    mn = ImageChops.darker(ImageChops.darker(r_, g_), b_)
+                    sat = ImageChops.subtract(mx, mn).point(
+                        lambda val: 0 if val <= 24 else (255 if val >= 56 else int((val - 24) * 255 / 32)))
+                    region = ImageChops.lighter(m, mp)
+                    m_led = ImageChops.multiply(ImageChops.multiply(region, sat), alpha)
+                    col = self._zone_cols().get(zi)
+                    glow = (255, 255, 255)
+                    if isinstance(col, str) and col.startswith("#") and len(col) == 7:
+                        glow = tuple(int(col[i:i + 2], 16) for i in (1, 3, 5))
+                    out = VH.highlight_leds(base, m_led, glow)
+                else:
+                    out = base.copy()
+            else:
+                out = base.copy()
+            k = width / float(out.width)
+            out = out.resize((width, int(round(out.height * k))), Image.LANCZOS)
+            return self._encode_img(out, "PNG")
+
+
+# ---------------------------------------------------------------- JS API Bridge --
+class GlacisJsApi:
+    """Clean JSON-safe methods exposed to WebView2 via window.pywebview.api.*"""
+
+    def __init__(self, ctrl: GlacisController):
+        self._c = ctrl
+
+    # Bootstrap & Polling
+    def bootstrap(self):
+        return self._c.get_bootstrap()
+
+    def poll(self):
+        return self._c.get_telemetry()
+
+    # Window Controls
+
+    def win_begin_drag(self):
+        return {"ok": WG.begin_drag(self._c.window)}
+
+    def win_close(self):
+        if self._c.cfg.get("close_to_tray", True) and self._c.on_hide_cb:
+            self._c.on_hide_cb()
+        elif self._c.on_quit_cb:
+            self._c.on_quit_cb()
+        return {"ok": True}
+
+    def hide_to_tray(self):
+        if self._c.on_hide_cb:
+            self._c.on_hide_cb()
+        return {"ok": True}
+
+    def quit_app(self):
+        if self._c.on_quit_cb:
+            self._c.on_quit_cb()
+        return {"ok": True}
+
+    # Settings
+    def set_ui_theme(self, mode):
+        return self._c.set_ui_theme(mode)
+
+    def set_autostart(self, on):
+        return self._c.set_autostart(on)
+
+    def set_close_to_tray(self, on):
+        return self._c.set_close_to_tray(on)
+
+    def set_ui_scale(self, pct):
+        return self._c.set_ui_scale(pct)
+
+    def notify_theme(self, eff):
+        return self._c.notify_theme(eff)
+
+    def rescan_all(self):
+        return self._c.rescan_all()
+
+    def get_logs(self):
+        return {"ok": True, "logs": self._c.get_logs()}
+
+    # Main LCD
+    def mb_lcd_set_draft(self, patch):
+        return self._c.mb_lcd_set_draft(patch)
+
+    def mb_lcd_apply(self, payload):
+        return self._c.mb_lcd_apply(payload)
+
+    def mb_lcd_scan_sensors(self):
+        return self._c.mb_lcd_scan_sensors()
+
+    def mb_lcd_pick_image(self):
+        return self._c.mb_lcd_pick_image()
+
+    def mb_lcd_upload_image(self, opts):
+        return self._c.mb_lcd_upload_image(opts)
+
+    def mb_lcd_delete_slot(self, slot):
+        return self._c.mb_lcd_delete_slot(slot)
+
+    def mb_lcd_clear_slots(self):
+        return self._c.mb_lcd_clear_slots()
+
+    # Main LED
+    def mb_led_save(self, patch):
+        return self._c.mb_led_save(patch)
+
+    def mb_led_apply(self, only_id=None):
+        return self._c.mb_led_apply(only_id)
+
+    def mb_led_all_off(self):
+        return self._c.mb_led_all_off()
+
+    def mb_led_identify(self, pid):
+        return self._c.mb_led_identify(pid)
+
+    def mb_led_detect(self):
+        return self._c.mb_led_detect()
+
+    # Main Fan
+    def mb_fan_save(self, patch, apply_now=False):
+        return self._c.mb_fan_save(patch, apply_now=apply_now)
+
+    def mb_fan_apply_preset(self, key, cid=None):
+        return self._c.mb_fan_apply_preset(key, cid=cid)
+
+    def mb_fan_apply_all(self):
+        return self._c.mb_fan_apply_all()
+
+    def mb_fan_restore_all(self):
+        return self._c.mb_fan_restore_all()
+
+    def mb_fan_identify(self, cid):
+        return self._c.mb_fan_identify(cid)
+
+    # SSD
+    def ssd_watch(self, on):
+        return self._c.ssd_watch(on)
+
+    def ui_state(self, view, sub=""):
+        return self._c.ui_state(view, sub)
+
+    def ssd_save(self, patch):
+        return self._c.ssd_save(patch)
+
+    def ssd_apply(self):
+        return self._c.ssd_apply()
+
+    def mb_fan_redetect(self):
+        return self._c.mb_fan_redetect()
+
+    # VGA LCD
+    def vga_lcd_save(self, patch):
+        return self._c.vga_lcd_save(patch)
+
+    def vga_lcd_set_mode(self, mode):
+        return self._c.vga_lcd_set_mode(mode)
+
+    def vga_lcd_power(self, on):
+        return self._c.vga_lcd_power(on)
+
+    def vga_lcd_apply_dash(self, mask, interval):
+        return self._c.vga_lcd_apply_dash(mask, interval)
+
+    def vga_lcd_set_feed(self, on):
+        return self._c.vga_lcd_set_feed(on)
+
+    def vga_lcd_apply_carousel(self, modes, interval):
+        return self._c.vga_lcd_apply_carousel(modes, interval)
+
+    def vga_lcd_pick_file(self, kind):
+        return self._c.vga_lcd_pick_file(kind)
+
+    def vga_lcd_upload(self, kind, opts=None):
+        return self._c.vga_lcd_upload(kind, opts)
+
+    def vga_lcd_save_flash(self):
+        return self._c.vga_lcd_save_flash()
+
+    def vga_lcd_recover(self):
+        return self._c.vga_lcd_recover()
+
+    # VGA LED
+    def vga_led_save(self, patch):
+        return self._c.vga_led_save(patch)
+
+    def vga_led_apply(self):
+        return self._c.vga_led_apply()
+
+    def vga_led_all_off(self):
+        return self._c.vga_led_all_off()
+
+    def vga_led_identify(self, zi):
+        return self._c.vga_led_identify(zi)
+
+
+# ---------------------------------------------------------------- Local HTTP Server --
+class GlacisHttpServer:
+    """Lightweight localhost-only HTTP server for static web files, assets, and dynamic PIL previews."""
+
+    def __init__(self, ctrl: GlacisController):
+        self.ctrl = ctrl
+        self.server = None
+        self.port = 0
+        self.thread = None
+
+    def start(self):
+        ctrl = self.ctrl
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass  # silent
+
+            def _send(self, code, data, ctype, cache="no-store"):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", cache)
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                    pass
+
+            def _serve_file(self, root_dir, rel_path, cache="no-cache"):
+                rel = unquote(rel_path).lstrip("/")
+                full = os.path.abspath(os.path.join(root_dir, rel))
+                if not full.startswith(os.path.abspath(root_dir)) or not os.path.isfile(full):
+                    self._send(404, b"Not Found", "text/plain")
+                    return
+                ctype, _ = mimetypes.guess_type(full)
+                if full.endswith(".js"):
+                    ctype = "application/javascript; charset=utf-8"
+                elif full.endswith(".css"):
+                    ctype = "text/css; charset=utf-8"
+                elif full.endswith(".html"):
+                    ctype = "text/html; charset=utf-8"
+                elif not ctype:
+                    ctype = "application/octet-stream"
+                with open(full, "rb") as f:
+                    self._send(200, f.read(), ctype, cache=cache)
+
+            def do_GET(self):
+                try:
+                    parsed = urlparse(self.path)
+                    path = parsed.path
+                    qs = parse_qs(parsed.query)
+
+                    if path in ("/", "/index.html"):
+                        self._serve_file(WEB_DIR, "index.html", cache="no-cache")
+                        return
+                    if path in ("/styles.css", "/app.js"):
+                        self._serve_file(WEB_DIR, path[1:], cache="no-cache")
+                        return
+                    if path.startswith("/assets/"):
+                        self._serve_file(ASSET_DIR, path[len("/assets/"):], cache="public, max-age=3600")
+                        return
+                    if path.startswith("/api/thumb/mb/"):
+                        parts = path[len("/api/thumb/mb/"):].split("/")
+                        if len(parts) == 2 and parts[1].isdigit():
+                            data, ctype = ctrl.render_mb_thumb(parts[0], int(parts[1]))
+                            self._send(200, data, ctype, cache="no-cache")
+                            return
+                    if path.startswith("/api/thumb/vga/"):
+                        m = path[len("/api/thumb/vga/"):]
+                        if m.isdigit():
+                            data, ctype = ctrl.render_vga_thumb(int(m))
+                            self._send(200, data, ctype, cache="public, max-age=3600")
+                            return
+                    if path == "/api/preview/mb_lcd":
+                        mode = int(qs["mode"][0]) if "mode" in qs and qs["mode"][0].isdigit() else None
+                        idx = int(qs["idx"][0]) if "idx" in qs and qs["idx"][0].isdigit() else None
+                        theme = int(qs["theme"][0]) if "theme" in qs and qs["theme"][0].isdigit() else None
+                        data, ctype = ctrl.render_mb_lcd(mode, idx, theme)
+                        self._send(200, data, ctype, cache="no-store")
+                        return
+                    if path == "/api/preview/mb_image":
+                        ip = qs.get("path", [""])[0]
+                        fit = qs.get("fit", ["cover"])[0]
+                        rot = int(qs.get("rotate", ["0"])[0] or 0)
+                        data, ctype = ctrl.render_mb_image_preview(ip, fit, rot)
+                        self._send(200, data, ctype, cache="no-store")
+                        return
+                    if path == "/api/preview/vga_lcd":
+                        mode = int(qs["mode"][0]) if "mode" in qs and qs["mode"][0].isdigit() else None
+                        data, ctype = ctrl.render_vga_lcd(mode)
+                        self._send(200, data, ctype, cache="no-store")
+                        return
+                    if path == "/api/preview/vga_hero":
+                        view = qs.get("view", ["side"])[0]
+                        sel = qs.get("sel", ["none"])[0]
+                        w = int(qs.get("w", ["860"])[0] or 860)
+                        data, ctype = ctrl.render_vga_hero(view, sel, w)
+                        self._send(200, data, ctype, cache="no-store")
+                        return
+
+                    self._send(404, b"Not Found", "text/plain")
+                except Exception as e:
+                    self._send(500, str(e).encode("utf-8"), "text/plain")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True, name="GlacisHttp")
+        self.thread.start()
+        return f"http://127.0.0.1:{self.port}/"
+
+    def stop(self):
+        if self.server:
+            try:
+                self.server.shutdown()
+                self.server.server_close()
+            except Exception:
+                pass
+            self.server = None

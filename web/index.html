@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="vi" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GLACIS</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Ambient Sculpted Silk & Caustic Backdrop -->
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="caustic caustic-1"></div>
+    <div class="caustic caustic-2"></div>
+    <div class="caustic caustic-3"></div>
+    <div class="caustic-sheen"></div>
+  </div>
+
+  <!-- Main App Shell -->
+  <div class="app-shell">
+    <!-- Single Floating Liquid Glass Command Dock -->
+    <header class="top-dock glass-dock pywebview-drag-region" id="top-dock">
+      <!-- Left: Brand (Home) OR Breadcrumb (Drilled-in) -->
+      <div class="dock-left">
+        <div class="brand-cluster" id="dock-brand">
+          <img class="brand-icon brand-icon-dark" src="/assets/app_icon.png" alt="GLACIS" draggable="false" />
+          <img class="brand-icon brand-icon-light" src="/assets/app_icon_light.png" alt="" draggable="false" />
+          <div class="brand-text">
+            <div class="brand-name">GLACIS</div>
+            <div class="brand-status" id="brand-status">
+              <span class="dot dot-emerald" id="online-dot"></span>
+              <span id="online-label">Trực tuyến</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="crumb-cluster hidden" id="dock-crumb">
+          <button class="glass-pill pill-back no-drag" id="btn-back-home" type="button">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8 10 12.5"/></svg>
+            <span>GLACIS</span>
+          </button>
+          <span class="crumb-slash">/</span>
+          <span class="crumb-current">
+            <span class="dot" id="crumb-dot"></span>
+            <span id="crumb-title">X870E Glacial</span>
+          </span>
+        </div>
+      </div>
+
+      <!-- Center: Quiet Edition Mark -->
+      <div class="dock-center">
+        <div class="edition-mark" id="dock-edition">GLACIAL &nbsp;&times;&nbsp; ICE</div>
+      </div>
+
+      <!-- Right: Quick-Swap Pill (Drilled-in) + Settings Sphere + Window Controls -->
+      <div class="dock-right no-drag">
+        <button class="glass-pill pill-swap hidden" id="btn-quick-swap" type="button">
+          <span class="dot" id="swap-dot"></span>
+          <span id="swap-label">RTX 5090 ICE</span>
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+        </button>
+
+        <button class="glass-sphere" id="btn-settings" type="button" title="Cài đặt">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3.2"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+
+        <span class="dock-sep"></span>
+
+        <div class="win-controls">
+          <button class="win-btn win-close win-close-ed" id="btn-win-close" type="button" title="Đóng">
+            <span class="wc-lbl">ĐÓNG</span>
+            <svg viewBox="0 0 12 12" width="12" height="12"><path d="M2.4 2.4L9.6 9.6M9.6 2.4L2.4 9.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Floating Settings Liquid Glass Popover -->
+    <div class="settings-popover glass-panel hidden" id="settings-popover" role="dialog" aria-label="Cài đặt">
+      <div class="micro-label">CÀI ĐẶT</div>
+      <div class="set-group">
+        <div class="set-caption">Giao diện</div>
+        <div class="seg-trough seg-3" id="theme-seg">
+          <button type="button" data-theme-val="light">Sáng</button>
+          <button type="button" data-theme-val="system">Hệ thống</button>
+          <button type="button" data-theme-val="dark">Tối</button>
+        </div>
+      </div>
+
+      <div class="set-group">
+        <div class="set-caption">Cỡ giao diện</div>
+        <div class="seg-trough seg-3" id="scale-seg">
+          <button type="button" data-scale-val="100">100%</button>
+          <button type="button" data-scale-val="125">125%</button>
+          <button type="button" data-scale-val="150">150%</button>
+        </div>
+      </div>
+
+      <div class="set-row">
+        <span>Khởi động cùng Windows</span>
+        <button class="watch-switch" id="sw-autostart" type="button" role="switch" aria-checked="false"><span class="knob"></span></button>
+      </div>
+      <div class="set-row">
+        <span>Đóng = ẩn xuống khay</span>
+        <button class="watch-switch" id="sw-close-tray" type="button" role="switch" aria-checked="true"><span class="knob"></span></button>
+      </div>
+
+      <div class="hairline"></div>
+
+      <button class="set-action" id="btn-set-rescan" type="button">
+        <span>Kết nối lại phần cứng</span>
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v3h-3"/></svg>
+      </button>
+      <button class="set-action" id="btn-set-logs" type="button">
+        <span>Nhật ký hoạt động</span>
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+      </button>
+      <button class="set-action" id="btn-set-tray" type="button">
+        <span>Ẩn xuống khay hệ thống</span>
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 11.5h10M8 3v6.5M5.5 7L8 9.5 10.5 7"/></svg>
+      </button>
+      <button class="set-action set-danger" id="btn-set-quit" type="button">
+        <span>Thoát GLACIS</span>
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3H3.5A1.5 1.5 0 0 0 2 4.5v7A1.5 1.5 0 0 0 3.5 13H6M10.5 11L13.5 8 10.5 5M13.5 8H6"/></svg>
+      </button>
+    </div>
+
+    <!-- Main Viewport -->
+    <main class="stage-container">
+
+      <!-- ================= VIEW 1: HOME SHOWROOM ================= -->
+      <section class="view view-home" id="view-home">
+        <div class="home-showroom">
+          <!-- Left: Tall X870E Glacial Motherboard -->
+          <div class="home-mb-col">
+            <div class="hw-eyebrow">ROG CROSSHAIR X870E GLACIAL</div>
+            <div class="hw-board-click" id="home-mb-trigger" role="button" tabindex="0" title="Nhấn để điều chỉnh X870E Glacial">
+              <div class="board-stage board-stage-home">
+                <img class="board-img" src="/assets/board_glacial_hd.png" alt="ROG Crosshair X870E Glacial" draggable="false" />
+                <img class="board-lcd-live" id="home-mb-lcd" src="/api/preview/mb_lcd" alt="Màn 5 inch" draggable="false" />
+                <img class="board-glass" src="/assets/board_glacial_glass_hd.png" alt="" draggable="false" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Top Editorial Telemetry + Bottom Sleek RTX 5090 ICE -->
+          <div class="home-right-col">
+            <div class="home-telemetry-block">
+              <div class="telemetry-eyebrow">
+                <span>LIVE TELEMETRY</span>
+                <span class="sep-dot">&middot;</span>
+                <span id="home-rig-line">RYZEN 9 9950X3D &middot; 48 GB DDR5 &middot; 40" 5K2K</span>
+              </div>
+              <div class="editorial-stats">
+                <div class="ed-stat">
+                  <div class="ed-val" id="h-cpu">--&deg;</div>
+                  <div class="ed-lbl"><span class="dot dot-garnet"></span>CPU PACKAGE</div>
+                </div>
+                <div class="ed-stat">
+                  <div class="ed-val" id="h-ram">--&deg;</div>
+                  <div class="ed-lbl"><span class="dot dot-ice"></span>DDR5 MEMORY</div>
+                </div>
+                <div class="ed-stat">
+                  <div class="ed-val" id="h-gpu">--&deg;</div>
+                  <div class="ed-lbl"><span class="dot dot-champagne"></span>RTX 5090</div>
+                </div>
+                <div class="ed-stat">
+                  <div class="ed-val" id="h-pwr">-- W</div>
+                  <div class="ed-lbl"><span class="dot dot-emerald"></span>GPU POWER</div>
+                </div>
+              </div>
+              <div class="hairline hairline-strong"></div>
+            </div>
+
+            <div class="home-gpu-block">
+              <div class="hw-eyebrow">AORUS RTX 5090 MASTER ICE</div>
+              <div class="hw-gpu-click" id="home-gpu-trigger" role="button" tabindex="0" title="Nhấn để điều chỉnh RTX 5090 MASTER ICE">
+                <img class="gpu-side-hero" id="home-gpu-img" src="/api/preview/vga_hero?view=side&sel=none&w=860" alt="AORUS RTX 5090 MASTER ICE" draggable="false" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom 6-Channel Console Dock -->
+        <div class="home-console glass-panel">
+          <div class="console-head">
+            <span class="micro-label">CHỌN MỤC ĐỂ ĐIỀU CHỈNH</span>
+            <button class="glass-pill pill-sm" id="btn-home-rescan" type="button">Quét lại kết nối</button>
+          </div>
+          <div class="console-grid">
+            <!-- Left Column: Mainboard -->
+            <div class="console-col">
+              <div class="col-eyebrow eyebrow-garnet">01 &nbsp;&middot;&nbsp; ROG CROSSHAIR X870E GLACIAL</div>
+              <button class="chan-row" data-nav="mb:lcd" type="button">
+                <span class="chan-main"><span class="dot" id="st-dot-mb-lcd"></span><strong>Màn hình 5"</strong></span>
+                <span class="chan-sub" id="st-sub-mb-lcd">Thông số trực tiếp · 80%</span>
+                <span class="chan-state" id="st-txt-mb-lcd">Hoạt động</span>
+                <span class="chan-chev">&rsaquo;</span>
+              </button>
+              <button class="chan-row" data-nav="mb:led" type="button">
+                <span class="chan-main"><span class="dot" id="st-dot-mb-led"></span><strong>LED</strong></span>
+                <span class="chan-sub" id="st-sub-mb-led">Đang kiểm tra...</span>
+                <span class="chan-state" id="st-txt-mb-led">Hoạt động</span>
+                <span class="chan-chev">&rsaquo;</span>
+              </button>
+              <button class="chan-row" data-nav="mb:fan" type="button">
+                <span class="chan-main"><span class="dot" id="st-dot-mb-fan"></span><strong>Fan</strong></span>
+                <span class="chan-sub" id="st-sub-mb-fan">-- RPM · BIOS</span>
+                <span class="chan-state" id="st-txt-mb-fan">Hoạt động</span>
+                <span class="chan-chev">&rsaquo;</span>
+              </button>
+            </div>
+
+            <div class="console-spine"></div>
+
+            <!-- Right Column: VGA -->
+            <div class="console-col">
+              <div class="col-eyebrow eyebrow-champagne">02 &nbsp;&middot;&nbsp; AORUS RTX 5090 MASTER ICE</div>
+              <button class="chan-row" data-nav="gpu:lcd" type="button">
+                <span class="chan-main"><span class="dot" id="st-dot-vga-lcd"></span><strong>Màn Edge View</strong></span>
+                <span class="chan-sub" id="st-sub-vga-lcd">Faith 1 · Sẵn sàng</span>
+                <span class="chan-state" id="st-txt-vga-lcd">Hoạt động</span>
+                <span class="chan-chev">&rsaquo;</span>
+              </button>
+              <button class="chan-row" data-nav="gpu:led" type="button">
+                <span class="chan-main"><span class="dot" id="st-dot-vga-led"></span><strong>LED</strong></span>
+                <span class="chan-sub" id="st-sub-vga-led">Đồng bộ</span>
+                <span class="chan-state" id="st-txt-vga-led">Hoạt động</span>
+                <span class="chan-chev">&rsaquo;</span>
+              </button>
+              <button class="chan-row" data-nav="gpu:lcd" type="button">
+                <span class="chan-main"><span class="dot" id="st-dot-vga-sensor"></span><strong>Cảm biến</strong></span>
+                <span class="chan-sub" id="st-sub-vga-sensor">--°C · -- MHz · -- W</span>
+                <span class="chan-state" id="st-txt-vga-sensor">Trực tiếp</span>
+                <span class="chan-chev">&rsaquo;</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW 2: MAINBOARD X870E GLACIAL ================= -->
+      <section class="view view-device hidden" id="view-mb">
+        <!-- Left Monolithic Vitrine -->
+        <aside class="vitrine glass-panel vitrine-mb">
+          <div class="vitrine-head">
+            <span class="micro-label">NO. 01 &nbsp;&middot;&nbsp; X870E GLACIAL</span>
+            <span class="vitrine-head-right">
+              <button class="glass-pill pill-sm zoom-reset hidden" id="btn-mb-zoom-reset" type="button" title="Xem toàn main">Toàn cảnh</button>
+              <span class="dot dot-garnet"></span>
+            </span>
+          </div>
+
+          <!-- v2.3.2: khung zoom động (LCD → zoom vào màn; LED/FAN → toàn main, chọn cổng/quạt → lướt tới) -->
+          <div class="zclip" id="mb-zoom">
+          <div class="board-stage board-stage-vitrine" id="mb-vitrine-stage">
+            <img class="board-img" src="/assets/board_glacial_hd.png" alt="X870E Glacial" draggable="false" />
+            <img class="board-lcd-live" id="mb-vitrine-lcd" src="/api/preview/mb_lcd" alt="Màn 5 inch" draggable="false" />
+            <img class="board-glass" src="/assets/board_glacial_glass_hd.png" alt="" draggable="false" />
+            <!-- Interactive Pin Overlay (LED / Fan) -->
+            <svg class="board-overlay-svg" id="mb-pin-svg" viewBox="0 0 637 707" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
+          </div>
+
+          <div class="hairline"></div>
+          <div class="micro-label">LIVE TELEMETRY</div>
+          <div class="editorial-stats editorial-compact">
+            <div class="ed-stat">
+              <div class="ed-val" id="mb-t-cpu">--&deg;</div>
+              <div class="ed-lbl"><span class="dot dot-garnet"></span>CPU</div>
+            </div>
+            <div class="ed-stat">
+              <div class="ed-val" id="mb-t-ram">--&deg;</div>
+              <div class="ed-lbl"><span class="dot dot-ice"></span>RAM</div>
+            </div>
+            <div class="ed-stat">
+              <div class="ed-val" id="mb-t-clk">--</div>
+              <div class="ed-lbl"><span class="dot dot-champagne"></span>CPU MHZ</div>
+            </div>
+          </div>
+          <div class="hairline"></div>
+          <div class="vitrine-foot">
+            <div class="vf-title"><span class="dot dot-emerald" id="mb-vf-dot"></span><span id="mb-vf-title">Màn hình 5" sẵn sàng</span></div>
+            <div class="vf-sub" id="mb-vf-sub">Độ sáng 80% · Tự động 1.0 s</div>
+          </div>
+        </aside>
+
+        <!-- Right Workspace -->
+        <div class="workspace" id="mb-workspace">
+          <div class="editorial-subbar editorial-subbar-garnet">
+            <nav class="editorial-subtabs" id="mb-subnav" aria-label="Mục điều chỉnh X870E Glacial"></nav>
+            <span class="editorial-submeta">5 MỤC ĐIỀU CHỈNH</span>
+          </div>
+          <div class="workspace-scroll">
+          <!-- SUB-VIEW: MB LCD -->
+          <div class="subpanel subpanel-tight" id="mb-sub-lcd">
+            <div class="glass-panel panel-card panel-card-tight">
+              <div class="panel-head-row lcd-head-row">
+                <div>
+                  <div class="micro-label">DISPLAY ATELIER</div>
+                  <div class="panel-title-row">
+                    <h2>Màn hình chính 5"</h2>
+                    <span class="title-hint hidden" id="mb-lcd-draft-hint">xem trước trực tiếp · xác nhận để áp dụng</span>
+                  </div>
+                </div>
+                <!-- 5 Mode Trough (nằm cùng hàng tiêu đề) -->
+                <div class="lcd-head-ctrls">
+                  <div class="seg-trough seg-compact seg-lcd-modes" id="mb-lcd-modes">
+                    <button type="button" data-mb-mode="4">Thông số</button>
+                    <button type="button" data-mb-mode="1">Hình nền</button>
+                    <button type="button" data-mb-mode="3">Animation</button>
+                    <button type="button" data-mb-mode="2">Ảnh của bạn</button>
+                  </div>
+                  <!-- Công tắc nguồn màn 5" (thay cho mục "Tắt màn") -->
+                  <div class="lcd-power-pill" id="mb-power-pill">
+                    <b id="mb-power-txt">BẬT</b>
+                    <button class="watch-switch sw-emerald" id="mb-power-sw" type="button" role="switch" aria-checked="true" title="Bật / tắt màn 5&quot;"><span class="knob"></span></button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="lcd-main">
+                <!-- Dynamic Mode Body -->
+                <div id="mb-lcd-body" class="lcd-body-fixed"></div>
+              </div>
+
+              <div class="hairline hairline-tight"></div>
+
+              <!-- Brightness + Standby + Garnet Apply -->
+              <div class="control-footer">
+                <div class="leica-slider-wrap">
+                  <span class="micro-label">ĐỘ SÁNG</span>
+                  <div class="leica-track">
+                    <input type="range" id="mb-brightness" min="0" max="100" value="80" />
+                    <div class="leica-ticks" aria-hidden="true"></div>
+                  </div>
+                  <span class="slider-readout" id="mb-brightness-val">80%</span>
+                </div>
+
+                <div class="standby-cluster">
+                  <span class="muted-label">Standby</span>
+                  <button class="watch-switch" id="mb-standby-sw" type="button" role="switch" aria-checked="false"><span class="knob"></span></button>
+                  <span class="standby-text" id="mb-standby-txt">Tắt khi nghỉ</span>
+                </div>
+
+                <div class="apply-cluster">
+                  <span class="draft-badge hidden" id="mb-lcd-dirty-badge">Chưa áp dụng</span>
+                  <button class="btn-garnet" id="btn-mb-lcd-apply" type="button">Áp dụng</button>
+                </div>
+              </div>
+            </div>
+
+            </div>
+
+          <!-- SUB-VIEW: MB LED -->
+          <div class="subpanel hidden" id="mb-sub-led">
+            <div class="glass-panel panel-card">
+              <div class="panel-head-row">
+                <div>
+                  <div class="micro-label">ILLUMINATION STUDIO</div>
+                  <div class="panel-title-row">
+                    <h2>Đèn ARGB Mainboard</h2>
+                    <span class="title-hint">4 cổng ARGB · bấm chấm trên main hoặc chọn bên dưới</span>
+                  </div>
+                </div>
+                <div class="inline-actions">
+                  <div class="seg-trough seg-compact" id="mb-led-sync-seg">
+                    <button type="button" data-sync="0">Từng cổng</button>
+                    <button type="button" data-sync="1">Đồng bộ</button>
+                  </div>
+                  <button class="glass-pill pill-sm" id="btn-mb-led-detect" type="button">Dò lại</button>
+                  <button class="glass-pill pill-sm" id="btn-mb-led-off" type="button">Tắt tất cả</button>
+                  <button class="btn-garnet" id="btn-mb-led-apply" type="button">Áp dụng</button>
+                </div>
+              </div>
+
+              <!-- 4 Port Cards -->
+              <div class="port-grid" id="mb-led-ports"></div>
+
+              <div class="hairline"></div>
+
+              <!-- Selected Port / Sync Editor -->
+              <div id="mb-led-editor"></div>
+            </div>
+          </div>
+
+          <!-- SUB-VIEW: MB FAN -->
+          <div class="subpanel hidden" id="mb-sub-fan">
+            <div class="glass-panel panel-card">
+              <div class="panel-head-row">
+                <div>
+                  <div class="micro-label">ACOUSTIC &amp; THERMAL INSTRUMENT</div>
+                  <div class="panel-title-row">
+                    <h2>Quạt &amp; Bơm tản nhiệt</h2>
+                    <span class="title-hint">kéo điểm trực tiếp trên biểu đồ để chỉnh tốc độ</span>
+                  </div>
+                </div>
+                <div class="inline-actions">
+                  <div class="seg-trough seg-compact" id="mb-fan-presets">
+                    <button type="button" data-preset="bios">BIOS</button>
+                    <button type="button" data-preset="quiet">Im lặng</button>
+                    <button type="button" data-preset="balanced">Cân bằng</button>
+                    <button type="button" data-preset="perf">Hiệu năng</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="fan-toolbar">
+                <label class="check-pill">
+                  <input type="checkbox" id="chk-fan-hide-zero" data-nodirty checked />
+                  <span>Ẩn kênh 0 RPM</span>
+                </label>
+                <label class="check-pill">
+                  <input type="checkbox" id="chk-fan-restore-exit" data-nodirty checked />
+                  <span>Trả về BIOS khi thoát</span>
+                </label>
+                <div class="spacer"></div>
+                <button class="glass-pill pill-sm" id="btn-fan-redetect" type="button">Quét lại</button>
+                <button class="glass-pill pill-sm" id="btn-fan-restore-all" type="button">Trả tất cả về BIOS</button>
+                <button class="btn-garnet" id="btn-fan-apply" type="button">Áp dụng</button>
+              </div>
+
+              <div class="fan-chan-strip" id="mb-fan-channels"></div>
+
+              <div class="hairline"></div>
+
+              <div id="mb-fan-editor"></div>
+            </div>
+          </div>
+
+          <!-- SUB-VIEW: MB RAM (chỉ xem; SMBus chỉ đọc khi có tác vụ cần) -->
+          <div class="subpanel hidden" id="mb-sub-ram">
+            <div class="glass-panel panel-card">
+              <div class="panel-head-row">
+                <div>
+                  <div class="micro-label">MEMORY ATELIER</div>
+                  <div class="panel-title-row">
+                    <h2>Bộ nhớ RAM</h2>
+                    <span class="title-hint" id="ram-hint">nhiệt đọc 10 giây/lần, chỉ xem</span>
+                  </div>
+                </div>
+              </div>
+              <div class="ram-top" id="ram-top"><div class="ram-empty">Đang đọc RAM...</div></div>
+              <div class="ram-mid">
+                <div class="ram-chart">
+                  <div class="micro-label">NHIỆT ĐỘ TỪNG THANH</div>
+                  <div class="ram-kpis" id="ram-kpis"></div>
+                  <div id="ram-chart-box"></div>
+                </div>
+                <div class="ram-procs">
+                  <div class="micro-label" style="margin-bottom:4px">ĂN RAM NHIỀU NHẤT</div>
+                  <div id="ram-procs"></div>
+                </div>
+              </div>
+              <div class="ram-smb">
+                <div class="smb-hd"><span class="micro-label">AI ĐANG ĐỌC SMBUS</span><span class="smb-st" id="smb-st"><i></i><span></span></span></div>
+                <div class="smb-note">Nhiệt RAM chỉ được đọc khi có ít nhất 1 mục dưới đây cần. Không còn mục nào thì SMBus nghỉ hẳn. Các mục dùng chung 1 lần đọc.</div>
+                <div id="smb-rows"></div>
+                <div class="smb-foot"><span>Lần đọc gần nhất <b id="smb-ago">—</b></span><span>Mỗi lần đọc mất <b id="smb-ms">—</b></span></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- SUB-VIEW: MB SSD (chỉ đọc; cài đặt cảnh báo qua nút Áp dụng) -->
+          <div class="subpanel hidden" id="mb-sub-ssd">
+            <div class="glass-panel panel-card">
+              <div class="panel-head-row">
+                <div>
+                  <div class="micro-label">STORAGE VAULT</div>
+                  <div class="panel-title-row">
+                    <h2>Ổ cứng SSD</h2>
+                    <span class="title-hint" id="ssd-hint">đọc nhiệt độ &amp; SMART, không ghi gì xuống ổ</span>
+                  </div>
+                </div>
+                <div class="inline-actions">
+                  <button class="glass-pill pill-sm" id="btn-ssd-rescan" type="button">Quét lại ổ</button>
+                  <button class="btn-garnet" id="btn-ssd-apply" type="button">Áp dụng</button>
+                </div>
+              </div>
+              <div class="ssd-drives" id="ssd-drives"><div class="ssd-empty">Đang đọc ổ cứng...</div></div>
+              <div class="ssd-detail" id="ssd-detail"></div>
+              <div class="ssd-links">
+                <div class="micro-label">LIÊN KẾT VỚI APP</div>
+                <div class="ssd-link">
+                  <div class="t"><b>Cảnh báo khi ổ nóng</b><span>Hiện thông báo ở khay hệ thống khi ổ vượt ngưỡng</span></div>
+                  <input class="glass-input" id="ssd-alert-c" type="number" min="40" max="95" value="70" />
+                  <span class="muted-label">°C</span>
+                  <button class="watch-switch" id="ssd-alert-sw" type="button" role="switch" aria-checked="false"><span class="knob"></span></button>
+                </div>
+                <div class="ssd-link">
+                  <div class="t"><b>Hiện nhiệt SSD lên màn 5"</b><span>Tab LCD → chế độ Thông số → Quét cảm biến → chọn dòng "SSD / tên ổ"</span></div>
+                  <button class="glass-pill pill-sm" type="button" data-goto="mb:lcd">Tới LCD</button>
+                </div>
+                <div class="ssd-link">
+                  <div class="t"><b>Quạt chạy theo nhiệt SSD</b><span>Tab FAN → chọn quạt → Đường cong → nguồn nhiệt "SSD" (lấy ổ nóng nhất)</span></div>
+                  <button class="glass-pill pill-sm" type="button" data-goto="mb:fan">Tới FAN</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= VIEW 3: VGA AORUS RTX 5090 MASTER ICE ================= -->
+      <section class="view view-device hidden" id="view-gpu">
+        <!-- Left Monolithic Vitrine -->
+        <aside class="vitrine glass-panel vitrine-gpu">
+          <div class="vitrine-head">
+            <span class="micro-label">NO. 02 &nbsp;&middot;&nbsp; AORUS RTX 5090 MASTER ICE</span>
+            <span class="dot dot-champagne"></span>
+          </div>
+
+          <div class="seg-trough seg-3 seg-compact" id="gpu-angle-seg">
+            <button type="button" data-angle="side">Mặt cạnh</button>
+            <button type="button" data-angle="front">Mặt quạt</button>
+            <button type="button" data-angle="back">Backplate</button>
+          </div>
+
+          <div class="gpu-hero-stage" id="gpu-hero-stage">
+            <img class="gpu-hero-img" id="gpu-hero-img" src="/api/preview/vga_hero?view=side&sel=lcd&w=820" alt="AORUS RTX 5090 MASTER ICE" draggable="false" />
+          </div>
+
+          <div class="hairline"></div>
+          <div class="micro-label">LIVE GPU TELEMETRY</div>
+          <div class="editorial-stats editorial-compact">
+            <div class="ed-stat">
+              <div class="ed-val" id="gpu-t-temp">--&deg;</div>
+              <div class="ed-lbl"><span class="dot dot-champagne"></span>TEMP</div>
+            </div>
+            <div class="ed-stat">
+              <div class="ed-val" id="gpu-t-pwr">-- W</div>
+              <div class="ed-lbl"><span class="dot dot-emerald"></span>POWER</div>
+            </div>
+            <div class="ed-stat">
+              <div class="ed-val" id="gpu-t-clk">--</div>
+              <div class="ed-lbl"><span class="dot dot-ice"></span>MHZ</div>
+            </div>
+          </div>
+          <div class="gpu-mini-metrics" id="gpu-mini-metrics">Usage --% &middot; VRAM --% &middot; Fan -- RPM</div>
+
+          <div class="hairline"></div>
+          <div class="micro-label">5 VÙNG ĐÈN RGB FUSION</div>
+          <div class="gpu-quick-zones" id="gpu-quick-zones"></div>
+        </aside>
+
+        <!-- Right Workspace -->
+        <div class="workspace" id="gpu-workspace">
+          <div class="editorial-subbar editorial-subbar-champagne">
+            <nav class="editorial-subtabs" id="gpu-subnav" aria-label="Mục điều chỉnh RTX 5090 MASTER ICE"></nav>
+            <span class="editorial-submeta">2 MỤC ĐIỀU CHỈNH</span>
+          </div>
+          <div class="workspace-scroll">
+          <!-- SUB-VIEW: GPU LCD -->
+          <div class="subpanel" id="gpu-sub-lcd">
+            <div class="glass-panel panel-card">
+              <div class="panel-head-row">
+                <div>
+                  <div class="micro-label">EDGE VIEW DISPLAY &nbsp;&middot;&nbsp; 320 &times; 170</div>
+                  <div class="panel-title-row">
+                    <h2>Màn hình Edge View</h2>
+                    <span class="title-hint">nền trắng · chữ đen nguyên bản trên chế độ thông số</span>
+                  </div>
+                </div>
+                <div class="inline-actions">
+                  <span class="gpu-pw-name"><b id="gpu-power-txt">BẬT</b></span>
+                  <button class="watch-switch sw-emerald" id="sw-gpu-lcd-power" type="button" role="switch" aria-checked="true"><span class="knob"></span></button>
+                </div>
+              </div>
+
+              <!-- 8 Mode Thumbnail Grid -->
+              <div class="vga-mode-grid" id="gpu-lcd-tiles"></div>
+
+              <div class="hairline"></div>
+
+              <!-- Dynamic Context Controls for Selected VGA Mode -->
+              <div id="gpu-lcd-context"></div>
+
+              <!-- Upload Progress Bar (when active) -->
+              <div class="progress-wrap hidden" id="gpu-upload-wrap">
+                <div class="progress-head">
+                  <span id="gpu-upload-msg">Đang nạp...</span>
+                  <span id="gpu-upload-pct">0%</span>
+                </div>
+                <div class="progress-bar"><div class="progress-fill" id="gpu-upload-fill"></div></div>
+              </div>
+
+              <div class="hairline"></div>
+
+              <!-- Live Feed Row -->
+              <div class="feed-row">
+                <div>
+                  <div class="feed-title">Đẩy thông số trực tiếp (~1 lần / giây)</div>
+                  <div class="feed-sub" id="gpu-feed-summary">Chờ dữ liệu từ card đồ họa...</div>
+                </div>
+                <button class="watch-switch" id="sw-gpu-feed" type="button" role="switch" aria-checked="true"><span class="knob"></span></button>
+              </div>
+
+              <div class="hairline"></div>
+
+              <!-- Bottom Action Row -->
+              <div class="action-footer">
+                <button class="glass-pill" id="btn-gpu-recover" type="button">Khôi phục màn</button>
+                <div class="inline-actions">
+                  <button class="glass-pill" id="btn-gpu-save" type="button">Lưu vào màn</button>
+                  <button class="btn-garnet" id="btn-gpu-lcd-apply" type="button">Áp dụng</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- SUB-VIEW: GPU LED -->
+          <div class="subpanel hidden" id="gpu-sub-led">
+            <div class="glass-panel panel-card">
+              <div class="panel-head-row">
+                <div>
+                  <div class="micro-label">RGB FUSION ATELIER</div>
+                  <div class="panel-title-row">
+                    <h2>Đèn LED Card đồ họa</h2>
+                    <span class="title-hint">5 vùng độc lập · tự lưu vào bộ nhớ card</span>
+                  </div>
+                </div>
+                <div class="inline-actions">
+                  <div class="seg-trough seg-compact" id="gpu-led-sync-seg">
+                    <button type="button" data-sync="1">Đồng bộ tất cả</button>
+                    <button type="button" data-sync="0">Từng vùng</button>
+                  </div>
+                  <button class="glass-pill pill-sm" id="btn-gpu-led-off" type="button">Tắt LED</button>
+                  <button class="btn-garnet" id="btn-gpu-led-apply" type="button">Áp dụng</button>
+                </div>
+              </div>
+
+              <div class="gpu-led-layout">
+                <div class="gpu-zone-list" id="gpu-led-zones"></div>
+                <div class="gpu-led-editor" id="gpu-led-editor"></div>
+              </div>
+            </div>
+          </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Logs Modal (Hidden by default, opened from Settings -> Nhật ký hoạt động) -->
+  <div class="modal-backdrop hidden" id="logs-modal">
+    <div class="modal-card glass-panel">
+      <div class="panel-head-row">
+        <div>
+          <div class="micro-label">SYSTEM DIAGNOSTICS</div>
+          <h3>Nhật ký hoạt động</h3>
+        </div>
+        <button class="glass-pill pill-sm" id="btn-close-logs" type="button">Đóng</button>
+      </div>
+      <pre class="logs-pre" id="logs-pre"></pre>
+    </div>
+  </div>
+
+  <!-- Floating Toast Feedback -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
